@@ -150,7 +150,7 @@ Available adapter tools:
 $tool_catalog
 Respond with ONLY one JSON object choosing the next action:
 - {"action":"call_tool","tool_name":"...","args":{...}}
-- {"action":"spawn_watch","watch_id":"...","watch_title":"...","selector_kind":"http|sql","selector_spec":"...","lifecycle":"Until|Once|ForDuration|Forever"}
+- {"action":"spawn_watch","watch_id":"...","watch_title":"...","selector_kind":"http|sql|cmd","selector_spec":"...","lifecycle":"Until|Once|ForDuration|Forever"}
 - {"action":"retire_watch","watch_id":"...","summary":"..."}
 - {"action":"write_memory","memory_kind":"finding|action","memory_content":"..."}
 - {"action":"done","verdict":"resolved|no_action|awaiting_approval|escalated","summary":"..."}

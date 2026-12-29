@@ -250,7 +250,7 @@ priv fn poll_watches(
     tc: TemperClient,
     goals: Map<str, GoalRow>,
     mut stats: TickStats,
-) needs { NetReach, std.sys.Random, std.sys.Stdio } {
+) needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
     let watcher = watcher_caller(cfg.agent_id)
     let watches = fetch_watches(tc, watcher)
     for w in watches {
@@ -323,7 +323,7 @@ priv fn resume_approved_actions(
     tc: TemperClient,
     goals: Map<str, GoalRow>,
     mut stats: TickStats,
-) needs { NetReach, std.sys.Random, std.sys.Stdio } {
+) needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
     let reasoner = reasoner_caller(cfg.agent_id)
     let actions = fetch_approved_actions(tc, reasoner)
     for a in actions {
@@ -378,7 +378,7 @@ priv fn process_events(
     tc: TemperClient,
     goals: Map<str, GoalRow>,
     mut stats: TickStats,
-) needs { NetReach, std.sys.Random, std.sys.Stdio } {
+) needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
     let reasoner = reasoner_caller(cfg.agent_id)
     let events = fetch_pending_events(tc, reasoner)
     let memories = fetch_active_memories(tc, reasoner)
@@ -620,7 +620,7 @@ priv fn maybe_compact_memory(
 }
 
 /// Run one deterministic outloop cycle across all goals, watches, approvals, events, and memory.
-pub fn run_tick(cfg: HarnessConfig) -> TickStats needs { NetReach, std.sys.Random, std.sys.Stdio } {
+pub fn run_tick(cfg: HarnessConfig) -> TickStats needs { ExecCaps, std.sys.Random, std.sys.Stdio } {
     let tc = TemperClient.from_config(cfg)
     let stats = TickStats {}
     let goals = fetch_goals(tc, reasoner_caller(cfg.agent_id))

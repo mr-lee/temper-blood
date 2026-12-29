@@ -157,3 +157,77 @@ test "is_safe_generic_url blocks cloud metadata SSRF and non-HTTP schemes" {
     assert(!is_safe_generic_url("http://169.254.169.254/latest/meta-data/"))
     assert(!is_safe_generic_url("file:///etc/passwd"))
 }
+
+test "command_tools parsing, fail-closed extra_args, and tier resolution work cleanly" {
+    let raw = """
+    {
+      "temper_url": "http://127.0.0.1:18090",
+      "command_tools": [
+        {
+          "name": "run_tests",
+          "tier": "read",
+          "program": "/bin/echo",
+          "args": ["ok"],
+          "cwd": "/tmp",
+          "timeout_ms": 5000,
+          "description": "Run local test suite"
+        },
+        {
+          "name": "publish_release",
+          "tier": "destructive",
+          "program": "/bin/echo",
+          "args": ["publish"],
+          "allow_extra_args": true
+        }
+      ]
+    }
+    """
+    let cfg = parse_config_json(raw) catch { _ => { assert(false); return } }
+    assert(cfg.command_tools.len() == 2)
+    assert(resolve_tool_tier(cfg, "generic", "run_tests") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "publish_release") == "Destructive")
+
+    let .Some(rt) = find_command_tool(cfg, "run_tests") else { assert(false); return }
+    assert(resolve_command_args(rt, "{}").is_ok())
+    assert(resolve_command_args(rt, "{\"extra_args\":[\"--bad\"]}").is_err())
+
+    let .Some(pr) = find_command_tool(cfg, "publish_release") else { assert(false); return }
+    let ok_args = resolve_command_args(pr, "{\"extra_args\":[\"--tag\",\"v1\"]}")
+    assert(ok_args.is_ok())
+    let av = ok_args.ok() ?? []
+    assert(av.len() == 3 && av[1] == "--tag" && av[2] == "v1")
+}
+
+test "cmd_evaluate_selector runs allowlisted read commands and refuses non-read commands" {
+    provide { std.sys.Host } {
+        let cfg = HarnessConfig {
+            command_tools: [
+                CommandTool { name: "pass_chk", tier: "read", program: "/usr/bin/true", args: [] },
+                CommandTool { name: "fail_chk", tier: "read", program: "/usr/bin/false", args: [] },
+                CommandTool { name: "mut_cmd", tier: "safe", program: "/usr/bin/true", args: [] },
+            ],
+        }
+        let r_fail = cmd_evaluate_selector(cfg.clone(), "fail_chk", "")
+        assert(r_fail.ok && r_fail.matched && !r_fail.retire_until)
+
+        let r_pass = cmd_evaluate_selector(cfg.clone(), "{\"command\":\"pass_chk\",\"fire_on\":\"zero\"}", "")
+        assert(r_pass.ok && r_pass.matched && r_pass.retire_until)
+
+        let r_refused = cmd_evaluate_selector(cfg, "mut_cmd", "")
+        assert(!r_refused.ok && r_refused.error.contains("non-read"))
+    }
+}
+
+test "scan_and_redact handles multi-byte UTF-8 text and URLs without boundary traps" {
+    let utf8_clean = "Dimensions 12 × 34 m · ✔ ok · https://example.org/item/123 · ℹ count 42"
+    let r1 = scan_and_redact(utf8_clean)
+    assert(!r1.has_secret)
+    assert(r1.clean_text == utf8_clean)
+
+    let utf8_secret = "Note · {\"client_password\":\"s3cr3t×val\"} · postgres://u:p@ss@host/db"
+    let r2 = scan_and_redact(utf8_secret)
+    assert(r2.has_secret)
+    assert(!r2.clean_text.contains("s3cr3t×val"))
+    assert(!r2.clean_text.contains("p@ss"))
+    assert(r2.clean_text.contains("Note ·"))
+}

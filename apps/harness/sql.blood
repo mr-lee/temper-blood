@@ -128,7 +128,9 @@ priv fn scan_sql_code(sql: str) -> (Vec<str>, bool, bool) {
             while i < n && is_sql_ident_byte(sql.byte(i)) { i += 1 }
             tokens.push(ascii_upper(sql[start..i].clone()))
         } else {
-            tokens.push(sql[i..i + 1].clone())
+            if b < 128 {
+                tokens.push(sql[i..i + 1].clone())
+            }
             i += 1
         }
     }

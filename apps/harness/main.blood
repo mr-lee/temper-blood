@@ -12,7 +12,7 @@ temper-blood-harness: standalone governed persistent agent & watch harness
       Start a persistent root GoalLoop.
 
   temper-blood-harness watch add --config <file> --goal <goal_id> --id <watch_id>
-      --title <title> --kind <http|sql> --spec <spec>
+      --title <title> --kind <http|sql|cmd> --spec <spec>
       [--lifecycle Forever|Until|ForDuration|Once] [--interval N] [--max-firings N]
       Attach a permanent or ephemeral watch ("whisker") to a GoalLoop.
 
@@ -122,7 +122,7 @@ priv fn cmd_watch_add(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sy
     0
 }
 
-priv fn cmd_tick(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_tick(args: Vec<str>) -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
     let stats = run_tick(cfg)
     let out = json_object([
@@ -138,7 +138,7 @@ priv fn cmd_tick(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env
     0
 }
 
-priv fn cmd_run(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn cmd_run(args: Vec<str>) -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
     let max_ticks = flag_i64(args, "--ticks", 0)
     let n: i64 = 0
@@ -195,7 +195,7 @@ priv fn cmd_status(args: Vec<str>) -> u8 needs { NetReach, std.sys.Fs, std.sys.E
     0
 }
 
-pub fn main() -> u8 needs { NetReach, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
     match args[0] {

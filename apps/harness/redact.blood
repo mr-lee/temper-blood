@@ -37,7 +37,7 @@ priv fn scrub_uri_passwords(input: str) -> (str, bool) {
     let i: u64 = 0
     let n = input.len()
     while i < n {
-        if i + 3 <= n && input[i..i + 3] == "://" {
+        if i + 3 <= n && input.byte(i) == ':' && input.byte(i + 1) == '/' && input.byte(i + 2) == '/' {
             out.push_str("://")
             i += 3
             let j = i
@@ -125,7 +125,7 @@ priv fn scrub_json_secret_fields(input: str) -> (str, bool, str) {
                     if cur.byte(key_end) == '\\' { break }
                     if cur.byte(key_end) == '"' { key_closed = true; break }
                 } else {
-                    if key_end + 2 <= n && cur[key_end..key_end + 2] == "\\\"" { key_closed = true; break }
+                    if key_end + 2 <= n && cur.byte(key_end) == '\\' && cur.byte(key_end + 1) == '"' { key_closed = true; break }
                 }
                 let kb = cur.byte(key_end)
                 if kb == '\n' || kb == '\r' || kb == '{' || kb == '}' || kb == ',' { break }
@@ -152,7 +152,12 @@ priv fn scrub_json_secret_fields(input: str) -> (str, bool, str) {
             }
             j += 1
             while j < n && is_ws(cur.byte(j)) { j += 1 }
-            if j + qlen > n || cur[j..j + qlen] != qopen {
+            let open_matches = if qlen == 1 {
+                j < n && cur.byte(j) == '"'
+            } else {
+                j + 2 <= n && cur.byte(j) == '\\' && cur.byte(j + 1) == '"'
+            }
+            if !open_matches {
                 out.push_str(cur[pos..j])
                 pos = j
                 continue
@@ -161,10 +166,10 @@ priv fn scrub_json_secret_fields(input: str) -> (str, bool, str) {
             let val_closed = false
             while k < n {
                 if qlen == 1 {
-                    if cur.byte(k) == '\\' && k + 1 < n { k += 2; continue }
+                    if cur.byte(k) == '\\' && k + 1 < n && cur.byte(k + 1) < 128 { k += 2; continue }
                     if cur.byte(k) == '"' { val_closed = true; break }
                 } else {
-                    if k + 2 <= n && cur[k..k + 2] == "\\\"" { val_closed = true; break }
+                    if k + 2 <= n && cur.byte(k) == '\\' && cur.byte(k + 1) == '"' { val_closed = true; break }
                 }
                 k += 1
             }
@@ -230,7 +235,7 @@ priv fn scrub_kv_secrets(input: str, prefixes: Vec<str>) -> (str, bool, str) {
                 let q = cur.byte(sep_end)
                 let k = sep_end + 1
                 while k < cur.len() {
-                    if cur.byte(k) == '\\' && k + 1 < cur.len() { k += 2; continue }
+                    if cur.byte(k) == '\\' && k + 1 < cur.len() && cur.byte(k + 1) < 128 { k += 2; continue }
                     if cur.byte(k) == q { break }
                     k += 1
                 }

@@ -4,7 +4,7 @@ Package {
     name: "harness"
     src: "."
     entry: "harness.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
     deps: [
         Dep { name: "temper_remote", caps: [.Clock, .Fs, .Net, .Random] }
     ]

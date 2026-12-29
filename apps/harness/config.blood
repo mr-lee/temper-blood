@@ -17,6 +17,20 @@ pub struct CustomTool {
     pub headers: Vec<(str, str)> = [],
 }
 
+/// Allowlisted local command tool declared in config (never invoked through a shell).
+/// Read-tier command tools can also back `cmd` watch selectors (`selector_kind: "cmd"`).
+@derive(Eq, Show)
+pub struct CommandTool {
+    pub name: str = "",
+    pub tier: str = "read",
+    pub program: str = "",
+    pub args: Vec<str> = [],
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 60_000,
+    pub allow_extra_args: bool = false,
+    pub description: str = "",
+}
+
 /// Optional read-only HTTP SQL telemetry endpoint (e.g. ClickHouse / OTel SQL).
 /// Intentionally omits `Show` because it holds a bearer token.
 @derive(Eq)
@@ -49,6 +63,7 @@ pub struct HarnessConfig {
     pub agent_id: str = "harness-core",
     pub telemetry: SqlTelemetryConfig = SqlTelemetryConfig {},
     pub custom_tools: Vec<CustomTool> = [],
+    pub command_tools: Vec<CommandTool> = [],
 }
 
 /// Parse a `KEY=VALUE` vault file (ignores blank lines and `#` comments).
@@ -134,6 +149,35 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
                     url,
                     description: text_or(item, "description", ""),
                     headers: hdrs,
+                })
+            }
+        }
+    }
+
+    if root.get("command_tools") is .Some(carr) && carr.is_array() {
+        let cit = carr.elems()
+        while cit.next(carr) is .Some(item) {
+            if !item.is_object() { continue }
+            let name = text_or(item, "name", "")
+            let program = text_or(item, "program", "")
+            if !name.is_empty() && !program.is_empty() {
+                let cargs: Vec<str> = []
+                if item.get("args") is .Some(an) && an.is_array() {
+                    let ait = an.elems()
+                    while ait.next(an) is .Some(av) {
+                        if av.as_str() is .Some(s) { cargs.push(s) }
+                    }
+                }
+                let tmo = u64_or(item, "timeout_ms", 60_000)
+                cfg.command_tools.push(CommandTool {
+                    name,
+                    tier: ascii_lower(text_or(item, "tier", "read")),
+                    program,
+                    args: cargs,
+                    cwd: text_or(item, "cwd", ""),
+                    timeout_ms: if tmo < 1_000 { 1_000 } else { tmo },
+                    allow_extra_args: bool_or(item, "allow_extra_args", false),
+                    description: text_or(item, "description", ""),
                 })
             }
         }

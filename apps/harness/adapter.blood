@@ -7,6 +7,9 @@
 /// tiered `custom_tools` webhooks, or by registering a custom compiled adapter here.
 namespace harness
 
+/// Capabilities needed for adapter execution (network + allowlisted local command runner).
+pub bundle ExecCaps = { NetReach, std.sys.Process }
+
 priv const HTTP_TIMEOUT_MS: u64 = 20_000
 priv const MAX_RESP_BYTES: u64 = 4_194_304
 
@@ -63,6 +66,13 @@ pub fn list_adapter_tools(cfg: HarnessConfig, _adapter_name: str) -> Vec<ToolSpe
             description: ct.description.clone(),
         })
     }
+    for cmd in cfg.command_tools {
+        out.push(ToolSpec {
+            name: cmd.name.clone(),
+            tier: cmd.tier.clone(),
+            description: cmd.description.clone(),
+        })
+    }
     out
 }
 
@@ -81,7 +91,7 @@ pub fn resolve_tool_tier(cfg: HarnessConfig, adapter_name: str, tool_name: str) 
     "Destructive"
 }
 
-/// Evaluate a watch selector (`http`, `http_json`, or `sql`).
+/// Evaluate a watch selector (`http`, `http_json`, `sql`, or `cmd`).
 pub fn evaluate_selector(
     cfg: HarnessConfig,
     _adapter_name: str,
@@ -89,10 +99,13 @@ pub fn evaluate_selector(
     selector_spec: str,
     _target_scope: str,
     last_cursor: str,
-) -> SelectorOutcome needs { NetReach } {
+) -> SelectorOutcome needs { ExecCaps } {
     let kind = ascii_lower(selector_kind.trim())
     if kind == "sql" || kind == "sql_monitor" {
         return sql_evaluate_selector(cfg.telemetry, selector_spec, last_cursor)
+    }
+    if kind == "cmd" || kind == "command" {
+        return cmd_evaluate_selector(cfg, selector_spec, last_cursor)
     }
     generic_evaluate_selector(selector_kind, selector_spec, last_cursor)
 }
@@ -129,7 +142,7 @@ pub fn execute_adapter_tool(
     args_json: str,
     _target_scope: str,
     idempotency_key: str,
-) -> ToolOutcome needs { NetReach } {
+) -> ToolOutcome needs { ExecCaps } {
     let raw = generic_execute_tool(cfg, tool_name, args_json, idempotency_key)
     let out_rep = scan_and_redact(raw.output)
     let err_rep = scan_and_redact(raw.error)
@@ -151,7 +164,7 @@ pub fn execute_adapter_tool(
 priv fn generic_evaluate_selector(selector_kind: str, selector_spec: str, last_cursor: str) -> SelectorOutcome needs { NetReach } {
     let kind = ascii_lower(selector_kind.trim())
     if kind != "http" && kind != "http_json" {
-        return SelectorOutcome { ok: false, error: "generic adapter supports selector_kind 'http', 'http_json', or 'sql', got '$selector_kind'" }
+        return SelectorOutcome { ok: false, error: "generic adapter supports selector_kind 'http', 'http_json', 'sql', or 'cmd', got '$selector_kind'" }
     }
     let url = selector_spec.trim().clone()
     let expect_field = "alert"
@@ -204,7 +217,7 @@ priv fn generic_execute_tool(
     tool_name: str,
     args_json: str,
     idempotency_key: str,
-) -> ToolOutcome needs { NetReach } {
+) -> ToolOutcome needs { ExecCaps } {
     if tool_name == "http_get" {
         let doc = std.json.Doc.parse(args_json) catch { std.json.Bad { .. } => return ToolOutcome { ok: false, error: "http_get args must be JSON {\"url\":\"...\"}" } }
         let url = text_or(doc.root(), "url", "")
@@ -259,6 +272,10 @@ priv fn generic_execute_tool(
             let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return ToolOutcome { ok: false, error: "custom tool $tool_name returned non-UTF-8 body" } }
             return ToolOutcome { ok: resp.status >= 200 && resp.status < 300, output: body, error: if resp.status >= 300 { "HTTP ${resp.status}" } else { "" } }
         }
+    }
+
+    if find_command_tool(cfg, tool_name) is .Some(cmd) {
+        return run_command_tool(cmd, args_json)
     }
 
     ToolOutcome { ok: false, error: "unknown tool '$tool_name'" }

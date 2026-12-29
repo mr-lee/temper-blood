@@ -20,6 +20,7 @@ Any software system (web app, service fleet, database control plane, QA/build pi
 
 - **HTTP / JSON watches (`http`, `http_json`)** — Poll any HTTP status/metrics endpoint with SSRF protection.
 - **Read-only SQL watches & `sql_query` (`sql`)** — Query any ClickHouse-compatible HTTP SQL endpoint with strict read-only lexical validation (rejects DDL/DML, stacked queries, `INTO OUTFILE`, `FORMAT`/`SETTINGS` overrides, and external table functions).
+- **Allowlisted local command watches & `command_tools` (`cmd`)** — Spawn exact `(program, argv)` checks directly via `std.sys.Process` (zero shell interpolation; watches restricted strictly to `read`-tier commands; `fire_on: "nonzero"` for regression watches and `fire_on: "zero"` for ephemeral `Until` recovery watches).
 - **Tiered webhook `custom_tools`** — Declare `read`, `safe`, or `destructive` HTTP tools in JSON config with optional headers and automatic `Idempotency-Key` forwarding on writes. All tool responses and errors pass through deterministic S0 secret scrubbing before reaching the LLM or Temper memory.
 
 ## Quickstart
