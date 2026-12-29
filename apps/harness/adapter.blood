@@ -1,0 +1,265 @@
+/// Pluggable domain adapter interface and built-in generic HTTP + SQL adapter.
+///
+/// The core persistent outloop never imports domain-specific details directly: it calls
+/// `evaluate_selector`, `enrich_context`, `list_adapter_tools`, `resolve_tool_tier`, and
+/// `execute_adapter_tool`. Any software system (web app, service fleet, build/QA pipeline,
+/// database control plane, or simulation harness) can connect via HTTP/SQL watches and
+/// tiered `custom_tools` webhooks, or by registering a custom compiled adapter here.
+namespace harness
+
+priv const HTTP_TIMEOUT_MS: u64 = 20_000
+priv const MAX_RESP_BYTES: u64 = 4_194_304
+
+/// Outcome of polling a `Watch` selector once.
+@derive(Eq, Show)
+pub struct SelectorOutcome {
+    pub ok: bool = false,
+    pub matched: bool = false,
+    pub match_count: i64 = 0,
+    pub cursor: str = "",
+    pub summary: str = "",
+    pub retire_until: bool = false,
+    pub error: str = "",
+}
+
+/// Metadata advertised to the S2 LLM for an adapter tool.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub name: str,
+    pub tier: str,
+    pub description: str,
+}
+
+/// Outcome of executing an adapter tool (always secret-scanned before returning!).
+@derive(Eq, Show)
+pub struct ToolOutcome {
+    pub ok: bool = false,
+    pub output: str = "",
+    pub redacted: bool = false,
+    pub secret_rule: str = "",
+    pub error: str = "",
+}
+
+/// List tools exposed by `adapter_name` for prompt generation.
+pub fn list_adapter_tools(cfg: HarnessConfig, _adapter_name: str) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = [
+        ToolSpec {
+            name: "http_get",
+            tier: "read",
+            description: "Fetch JSON/text from an HTTP endpoint: {\"url\": \"http://...\"}",
+        },
+    ]
+    if !cfg.telemetry.url.trim().is_empty() {
+        out.push(ToolSpec {
+            name: "sql_query",
+            tier: "read",
+            description: "Run a read-only SELECT or WITH query against the configured SQL telemetry endpoint: {\"sql\": \"SELECT ...\"}",
+        })
+    }
+    for ct in cfg.custom_tools {
+        out.push(ToolSpec {
+            name: ct.name.clone(),
+            tier: ct.tier.clone(),
+            description: ct.description.clone(),
+        })
+    }
+    out
+}
+
+/// Resolve the governance tier (`"Read"`, `"Safe"`, or `"Destructive"`) for `tool_name`.
+/// Unknown tools fail closed as `"Destructive"` so they can never bypass human approval.
+pub fn resolve_tool_tier(cfg: HarnessConfig, adapter_name: str, tool_name: str) -> str {
+    let tools = list_adapter_tools(cfg, adapter_name)
+    for t in tools {
+        if t.name == tool_name {
+            let low = ascii_lower(t.tier)
+            if low == "read" { return "Read" }
+            if low == "safe" { return "Safe" }
+            return "Destructive"
+        }
+    }
+    "Destructive"
+}
+
+/// Evaluate a watch selector (`http`, `http_json`, or `sql`).
+pub fn evaluate_selector(
+    cfg: HarnessConfig,
+    _adapter_name: str,
+    selector_kind: str,
+    selector_spec: str,
+    _target_scope: str,
+    last_cursor: str,
+) -> SelectorOutcome needs { NetReach } {
+    let kind = ascii_lower(selector_kind.trim())
+    if kind == "sql" || kind == "sql_monitor" {
+        return sql_evaluate_selector(cfg.telemetry, selector_spec, last_cursor)
+    }
+    generic_evaluate_selector(selector_kind, selector_spec, last_cursor)
+}
+
+/// Build an optional compact domain context packet for S2 investigations.
+pub fn enrich_context(
+    _cfg: HarnessConfig,
+    _adapter_name: str,
+    target_scope: str,
+    event_summary: str,
+) -> str {
+    if target_scope.trim().is_empty() {
+        event_summary.clone()
+    } else {
+        truncate_text("scope=$target_scope | trigger=$event_summary", 1200)
+    }
+}
+
+/// Reject unsafe URLs in the generic HTTP adapter (non-http/https schemes or cloud metadata IPs).
+pub fn is_safe_generic_url(url: str) -> bool {
+    let low = ascii_lower(url.trim())
+    if !low.starts_with("http://") && !low.starts_with("https://") { return false }
+    if low.contains("169.254.169.254") || low.contains("metadata.google.internal") || low.contains("[::ffff:169.254.169.254]") {
+        return false
+    }
+    true
+}
+
+/// Execute an adapter tool and ALWAYS scan + scrub both its output AND error text for plaintext secrets.
+pub fn execute_adapter_tool(
+    cfg: HarnessConfig,
+    _adapter_name: str,
+    tool_name: str,
+    args_json: str,
+    _target_scope: str,
+    idempotency_key: str,
+) -> ToolOutcome needs { NetReach } {
+    let raw = generic_execute_tool(cfg, tool_name, args_json, idempotency_key)
+    let out_rep = scan_and_redact(raw.output)
+    let err_rep = scan_and_redact(raw.error)
+    let any_secret = out_rep.has_secret || err_rep.has_secret
+    let rule = if !out_rep.rule.is_empty() { out_rep.rule } else { err_rep.rule }
+    ToolOutcome {
+        ok: raw.ok,
+        output: truncate_text(out_rep.clean_text, 2000),
+        redacted: any_secret,
+        secret_rule: rule,
+        error: truncate_text(err_rep.clean_text, 400),
+    }
+}
+
+// ============================================================================
+// Built-in Generic HTTP / JSON / Webhook Adapter
+// ============================================================================
+
+priv fn generic_evaluate_selector(selector_kind: str, selector_spec: str, last_cursor: str) -> SelectorOutcome needs { NetReach } {
+    let kind = ascii_lower(selector_kind.trim())
+    if kind != "http" && kind != "http_json" {
+        return SelectorOutcome { ok: false, error: "generic adapter supports selector_kind 'http', 'http_json', or 'sql', got '$selector_kind'" }
+    }
+    let url = selector_spec.trim().clone()
+    let expect_field = "alert"
+    if selector_spec.trim().starts_with("{") {
+        let doc = std.json.Doc.parse(selector_spec) catch { std.json.Bad { .. } => return SelectorOutcome { ok: false, error: "invalid JSON selector_spec" } }
+        let root = doc.root()
+        url = text_or(root, "url", "")
+        expect_field = text_or(root, "field", "alert")
+    }
+    if url.is_empty() || !is_safe_generic_url(url) {
+        return SelectorOutcome { ok: false, error: "http selector requires a safe http(s) url" }
+    }
+    let resp = temper_remote.send_http(temper_remote.HttpRequest {
+        method: "GET",
+        url,
+        headers: [temper_remote.Header { name: "Accept", value: "application/json" }],
+        body: [],
+        timeout_ms: HTTP_TIMEOUT_MS,
+        max_response_bytes: MAX_RESP_BYTES,
+    }) catch { e => return SelectorOutcome { ok: false, error: "http selector error: $e" } }
+    let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return SelectorOutcome { ok: false, error: "http selector returned non-UTF-8 body" } }
+    if resp.status < 200 || resp.status >= 300 {
+        return SelectorOutcome { ok: false, error: "http selector returned status ${resp.status}" }
+    }
+    let report = scan_and_redact(body)
+    let doc = std.json.Doc.parse(report.clean_text) catch { std.json.Bad { .. } => return SelectorOutcome {
+        ok: true,
+        matched: !report.clean_text.trim().is_empty(),
+        match_count: if report.clean_text.trim().is_empty() { 0 } else { 1 },
+        cursor: last_cursor.clone(),
+        summary: truncate_text(report.clean_text.trim(), 400),
+    } }
+    let root = doc.root()
+    let matched = bool_or(root, expect_field, false) || bool_or(root, "matched", false)
+    let retire_until = bool_or(root, "resolved", false) || bool_or(root, "condition_met", false)
+    let cursor = text_or(root, "cursor", last_cursor)
+    let summary = text_in(root, "summary") ?? truncate_text(report.clean_text.trim(), 400)
+    SelectorOutcome {
+        ok: true,
+        matched,
+        match_count: if matched { 1 } else { 0 },
+        cursor,
+        summary,
+        retire_until,
+    }
+}
+
+priv fn generic_execute_tool(
+    cfg: HarnessConfig,
+    tool_name: str,
+    args_json: str,
+    idempotency_key: str,
+) -> ToolOutcome needs { NetReach } {
+    if tool_name == "http_get" {
+        let doc = std.json.Doc.parse(args_json) catch { std.json.Bad { .. } => return ToolOutcome { ok: false, error: "http_get args must be JSON {\"url\":\"...\"}" } }
+        let url = text_or(doc.root(), "url", "")
+        if url.is_empty() || !is_safe_generic_url(url) { return ToolOutcome { ok: false, error: "http_get requires a safe http(s) url" } }
+        let resp = temper_remote.send_http(temper_remote.HttpRequest {
+            method: "GET",
+            url,
+            headers: [temper_remote.Header { name: "Accept", value: "application/json" }],
+            body: [],
+            timeout_ms: HTTP_TIMEOUT_MS,
+            max_response_bytes: MAX_RESP_BYTES,
+        }) catch { e => return ToolOutcome { ok: false, error: "http_get transport: $e" } }
+        let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return ToolOutcome { ok: false, error: "http_get returned non-UTF-8 body" } }
+        return ToolOutcome { ok: resp.status >= 200 && resp.status < 300, output: body, error: if resp.status >= 300 { "HTTP ${resp.status}" } else { "" } }
+    }
+
+    if tool_name == "sql_query" {
+        let doc = std.json.Doc.parse(args_json) catch { std.json.Bad { .. } => return ToolOutcome { ok: false, error: "sql_query args must be JSON {\"sql\":\"SELECT ...\"}" } }
+        let sql = text_or(doc.root(), "sql", "")
+        return match sql_telemetry_query(cfg.telemetry, sql) {
+            .Ok(rows) => ToolOutcome { ok: true, output: json_array(rows) },
+            .Err(e) => ToolOutcome { ok: false, error: e },
+        }
+    }
+
+    for ct in cfg.custom_tools {
+        if ct.name == tool_name {
+            if !is_safe_generic_url(ct.url) {
+                return ToolOutcome { ok: false, error: "custom tool $tool_name url must be a safe http(s) url" }
+            }
+            let headers: Vec<temper_remote.Header> = [
+                temper_remote.Header { name: "Accept", value: "application/json" },
+            ]
+            let is_write = ct.method == "POST" || ct.method == "PUT" || ct.method == "PATCH"
+            if is_write {
+                headers.push(temper_remote.Header { name: "Content-Type", value: "application/json" })
+                let ikey = if !idempotency_key.trim().is_empty() { idempotency_key.trim().clone() } else { "harness-tool-op" }
+                headers.push(temper_remote.Header { name: "Idempotency-Key", value: ikey })
+            }
+            for (hk, hv) in ct.headers {
+                headers.push(temper_remote.Header { name: hk.clone(), value: hv.clone() })
+            }
+            let req_body = if ct.method == "GET" { [] } else { std.bytes.of_str(args_json) }
+            let resp = temper_remote.send_http(temper_remote.HttpRequest {
+                method: ct.method.clone(),
+                url: ct.url.clone(),
+                headers,
+                body: req_body,
+                timeout_ms: HTTP_TIMEOUT_MS,
+                max_response_bytes: MAX_RESP_BYTES,
+            }) catch { e => return ToolOutcome { ok: false, error: "custom tool $tool_name error: $e" } }
+            let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return ToolOutcome { ok: false, error: "custom tool $tool_name returned non-UTF-8 body" } }
+            return ToolOutcome { ok: resp.status >= 200 && resp.status < 300, output: body, error: if resp.status >= 300 { "HTTP ${resp.status}" } else { "" } }
+        }
+    }
+
+    ToolOutcome { ok: false, error: "unknown tool '$tool_name'" }
+}

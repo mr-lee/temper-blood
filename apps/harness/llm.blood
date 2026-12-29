@@ -1,0 +1,206 @@
+/// OpenAI-compatible S2 LLM client for the persistent agent harness.
+///
+/// Works with any OpenAI-compatible `/v1/chat/completions` endpoint (local proxy, vLLM,
+/// OpenAI, Anthropic-compatible gateway, etc.) configured purely via external config/vault/env.
+namespace harness
+
+priv const LLM_TIMEOUT_MS: u64 = 60_000
+priv const LLM_MAX_BYTES: u64 = 4_194_304
+
+/// One structured decision returned by the S2 model for a step in an investigation.
+@derive(Eq, Show)
+pub struct AgentDecision {
+    pub ok: bool = false,
+    /// `"call_tool" | "spawn_watch" | "retire_watch" | "write_memory" | "done"`
+    pub action: str = "done",
+    pub tool_name: str = "",
+    pub args_json: str = "{}",
+    pub watch_id: str = "",
+    pub watch_title: str = "",
+    pub selector_kind: str = "http",
+    pub selector_spec: str = "",
+    pub lifecycle: str = "Until",
+    pub memory_kind: str = "finding",
+    pub memory_content: str = "",
+    pub verdict: str = "handled",
+    pub summary: str = "",
+    pub tokens_used: i64 = 0,
+    pub error: str = "",
+}
+
+/// Extract a JSON object from an assistant content string (handles optional ```json fences).
+pub fn extract_json_object(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("```") {
+        if (try s.find("\n")) is .Ok(nl) {
+            s = s[nl + 1..s.len()].trim().clone()
+        }
+        if s.ends_with("```") && s.len() >= 3 {
+            s = s[0..s.len() - 3].trim().clone()
+        }
+    }
+    let start = s.find("{") catch { std.NotFound => return s }
+    let end = std.text.rfind(s, "}") catch { std.NotFound => return s }
+    if end >= start { s[start..end + 1].clone() } else { s }
+}
+
+/// Parse an OpenAI `/v1/chat/completions` JSON response into an `AgentDecision`.
+pub fn parse_llm_response(raw_body: str) -> AgentDecision {
+    let doc = std.json.Doc.parse(raw_body) catch { std.json.Bad { .. } => return AgentDecision { ok: false, error: "LLM returned non-JSON response" } }
+    let root = doc.root()
+
+    let tokens: i64 = if root.get("usage") is .Some(u) {
+        i64_or(u, "total_tokens", i64_or(u, "prompt_tokens", 0) + i64_or(u, "completion_tokens", 0))
+    } else {
+        0
+    }
+
+    let content = ""
+    if root.get("choices") is .Some(choices) && choices.is_array() {
+        if choices.at(0) is .Some(c0) {
+            if c0.get("message") is .Some(msg) {
+                content = text_or(msg, "content", "")
+                // Also support native OpenAI `tool_calls` array if returned instead of JSON content.
+                if content.trim().is_empty() {
+                    if msg.get("tool_calls") is .Some(tcs) && tcs.is_array() {
+                        if tcs.at(0) is .Some(tc0) {
+                            if tc0.get("function") is .Some(fn_obj) {
+                                let tname = text_or(fn_obj, "name", "")
+                                let targs = text_or(fn_obj, "arguments", "{}")
+                                if !tname.is_empty() {
+                                    return AgentDecision {
+                                        ok: true,
+                                        action: "call_tool",
+                                        tool_name: tname,
+                                        args_json: targs,
+                                        tokens_used: tokens,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let json_text = extract_json_object(content)
+    let ddoc = std.json.Doc.parse(json_text) catch { std.json.Bad { .. } => return AgentDecision {
+        ok: false,
+        tokens_used: tokens,
+        error: "LLM response did not contain a valid JSON decision object",
+    } }
+    let d = ddoc.root()
+    if !d.is_object() {
+        return AgentDecision {
+            ok: false,
+            tokens_used: tokens,
+            error: "LLM JSON decision must be an object",
+        }
+    }
+    let args_node = d.get("args")
+    let args_json = if args_node is .Some(an) {
+        if an.is_str() { an.as_str() ?? "{}" } else { an.encode() }
+    } else {
+        text_or(d, "args_json", "{}")
+    }
+
+    AgentDecision {
+        ok: true,
+        action: ascii_lower(text_or(d, "action", "done")),
+        tool_name: text_or(d, "tool_name", ""),
+        args_json,
+        watch_id: text_or(d, "watch_id", ""),
+        watch_title: text_or(d, "watch_title", ""),
+        selector_kind: text_or(d, "selector_kind", "http"),
+        selector_spec: text_or(d, "selector_spec", ""),
+        lifecycle: text_or(d, "lifecycle", "Until"),
+        memory_kind: text_or(d, "memory_kind", "finding"),
+        memory_content: text_or(d, "memory_content", ""),
+        verdict: text_or(d, "verdict", "handled"),
+        summary: text_or(d, "summary", ""),
+        tokens_used: tokens,
+    }
+}
+
+/// Ask the configured S2 LLM for the next structured step in an investigation.
+pub fn ask_reasoner(
+    cfg: HarnessConfig,
+    goal_title: str,
+    adapter_name: str,
+    tools: Vec<ToolSpec>,
+    memory_summary: str,
+    event_context: str,
+    step_history: str,
+) -> AgentDecision needs { NetReach } {
+    if cfg.llm_url.trim().is_empty() {
+        return AgentDecision { ok: false, error: "llm_url is not configured" }
+    }
+
+    let tool_lines = std.bytes.Bytes.new()
+    for t in tools {
+        tool_lines.push_str("- ${t.name} [${t.tier}]: ${t.description}\n")
+    }
+    let tool_catalog = tool_lines.to_str() ?? ""
+
+    let system_prompt = """
+You are a governed persistent agent inside the Temper-Blood Agent Harness.
+Goal: $goal_title (adapter: $adapter_name).
+Available adapter tools:
+$tool_catalog
+Respond with ONLY one JSON object choosing the next action:
+- {"action":"call_tool","tool_name":"...","args":{...}}
+- {"action":"spawn_watch","watch_id":"...","watch_title":"...","selector_kind":"http|sql","selector_spec":"...","lifecycle":"Until|Once|ForDuration|Forever"}
+- {"action":"retire_watch","watch_id":"...","summary":"..."}
+- {"action":"write_memory","memory_kind":"finding|action","memory_content":"..."}
+- {"action":"done","verdict":"resolved|no_action|awaiting_approval|escalated","summary":"..."}
+Never persist plaintext passwords, tokens, or API keys in memory.
+"""
+
+    let user_prompt = """
+Shared memory:
+$memory_summary
+
+Incoming watch event & context:
+$event_context
+
+Steps taken so far:
+$step_history
+"""
+
+    let messages = json_array([
+        json_object([("role", quoted("system")), ("content", quoted(system_prompt))]),
+        json_object([("role", quoted("user")), ("content", quoted(user_prompt))]),
+    ])
+    let req_body = json_object([
+        ("model", quoted(cfg.llm_model)),
+        ("temperature", "0"),
+        ("messages", messages),
+    ])
+
+    let headers: Vec<temper_remote.Header> = [
+        temper_remote.Header { name: "Content-Type", value: "application/json" },
+        temper_remote.Header { name: "Accept", value: "application/json" },
+    ]
+    if !cfg.llm_api_key.trim().is_empty() && !cfg.llm_auth_header.trim().is_empty() {
+        headers.push(temper_remote.Header {
+            name: cfg.llm_auth_header.trim().clone(),
+            value: "${cfg.llm_auth_prefix}${cfg.llm_api_key.trim()}",
+        })
+    }
+
+    let resp = temper_remote.send_http(temper_remote.HttpRequest {
+        method: "POST",
+        url: cfg.llm_url.clone(),
+        headers,
+        body: std.bytes.of_str(req_body),
+        timeout_ms: LLM_TIMEOUT_MS,
+        max_response_bytes: LLM_MAX_BYTES,
+    }) catch { e => return AgentDecision { ok: false, error: "LLM transport error: $e" } }
+
+    let body = std.Vec.to_str(resp.body) catch { std.Malformed { .. } => return AgentDecision { ok: false, error: "LLM returned non-UTF-8 response" } }
+    if resp.status < 200 || resp.status >= 300 {
+        return AgentDecision { ok: false, error: "LLM HTTP ${resp.status}: ${truncate_text(body.trim(), 200)}" }
+    }
+    parse_llm_response(body)
+}

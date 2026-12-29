@@ -1,0 +1,159 @@
+/// Unit tests for `harness`: secret redaction, SQL safety, config/vault loading,
+/// LLM response parsing, and fail-closed governance tiers.
+namespace harness
+
+test "scan_and_redact scrubs URI credentials and flags secret" {
+    let raw = "conn=postgres://admin:SuperSecretPass99@db-primary.internal:5432/shop"
+    let r = scan_and_redact(raw)
+    assert(r.has_secret)
+    assert(r.rule == "uri_credentials")
+    assert(!r.clean_text.contains("SuperSecretPass99"))
+    assert(r.clean_text.contains("postgres://admin:[REDACTED]@db-primary.internal:5432/shop"))
+}
+
+test "scan_and_redact scrubs JSON credential fields including compound names" {
+    let raw = r#"{"service":"checkout","db_password":"s3cr3t-pw-42","client_password":"cli-pw-1","admin_secret":"adm-pw-2","token_budget":"50000"}"#
+    let r = scan_and_redact(raw)
+    assert(r.has_secret)
+    assert(!r.clean_text.contains("s3cr3t-pw-42"))
+    assert(!r.clean_text.contains("cli-pw-1"))
+    assert(!r.clean_text.contains("adm-pw-2"))
+    assert(r.clean_text.contains("\"[REDACTED]\""))
+    assert(r.clean_text.contains("\"token_budget\":\"50000\""))
+}
+
+test "scan_and_redact scrubs bearer and API key tokens" {
+    let raw = "Authorization: Bearer tok_live_1234567890abcdef and key sk-proj-abcdefghijklmnop"
+    let r = scan_and_redact(raw)
+    assert(r.has_secret)
+    assert(!r.clean_text.contains("tok_live_1234567890abcdef"))
+    assert(!r.clean_text.contains("sk-proj-abcdefghijklmnop"))
+}
+
+test "scan_and_redact leaves clean operational summaries untouched" {
+    let raw = "Scaled checkout-api from 2 to 4 replicas after p95 latency peaked at 940ms"
+    let r = scan_and_redact(raw)
+    assert(!r.has_secret)
+    assert(r.clean_text == raw)
+}
+
+test "scan_and_redact blocks quoted kv secrets, multi-at URIs, escaped JSON, and lowercase bearer" {
+    let q = scan_and_redact("password=\"SuperSecret123\" api_key='abc_xyz_99'")
+    assert(q.has_secret)
+    assert(!q.clean_text.contains("SuperSecret123"))
+    assert(!q.clean_text.contains("abc_xyz_99"))
+
+    let uri = scan_and_redact("postgres://admin:foo@bar@db.local:5432/app")
+    assert(uri.has_secret)
+    assert(!uri.clean_text.contains("foo"))
+    assert(!uri.clean_text.contains("bar"))
+    assert(uri.clean_text.contains("postgres://admin:[REDACTED]@db.local:5432/app"))
+
+    let esc = scan_and_redact(r#"{"Body":"{\"db_password\":\"nested-secret-42\"}"}"#)
+    assert(esc.has_secret)
+    assert(!esc.clean_text.contains("nested-secret-42"))
+
+    let low_b = scan_and_redact("authorization: bearer lower_case_tok_123456789")
+    assert(low_b.has_secret)
+    assert(!low_b.clean_text.contains("lower_case_tok_123456789"))
+}
+
+test "is_readonly_sql accepts SELECT and WITH and rejects DDL/DML/stacked SQL" {
+    assert(is_readonly_sql("SELECT count() FROM otel_logs"))
+    assert(is_readonly_sql("  -- comment\nWITH x AS (SELECT 1) SELECT * FROM x;"))
+    assert(!is_readonly_sql("DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("DELETE FROM otel_logs WHERE 1=1"))
+    assert(!is_readonly_sql("SELECT 1; DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("INSERT INTO t VALUES (1)"))
+}
+
+test "is_readonly_sql blocks nested comments, backtick quote bypass, OUTFILE, FORMAT, SETTINGS, and SSRF table functions" {
+    assert(!is_readonly_sql("/* /* */ SELECT 1 */ DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("SELECT `a'b` FROM otel_logs; DROP TABLE otel_logs"))
+    assert(!is_readonly_sql("SELECT * FROM otel_logs INTO OUTFILE '/tmp/pwn'"))
+    assert(!is_readonly_sql("SELECT * FROM otel_logs FORMAT TabSeparated"))
+    assert(!is_readonly_sql("SELECT * FROM otel_logs SETTINGS max_threads=1"))
+    assert(!is_readonly_sql("SELECT * FROM url('http://169.254.169.254/latest/meta-data/')"))
+    assert(!is_readonly_sql("SELECT * FROM file('/etc/passwd')"))
+    assert(!is_readonly_sql("SELECT * FROM s3('https://bucket/key')"))
+    assert(is_readonly_sql("SELECT count() FROM otel_logs WHERE Body = 'heartbeat';"))
+}
+
+test "resolve_tool_tier enforces read/safe/destructive and fails closed on unknown tools" {
+    let cfg = HarnessConfig {
+        telemetry: SqlTelemetryConfig { url: "http://127.0.0.1:8123" },
+        custom_tools: [
+            CustomTool { name: "inspect_service", tier: "read", method: "GET", url: "http://127.0.0.1:9000/inspect" },
+            CustomTool { name: "scale_service", tier: "safe", method: "POST", url: "http://127.0.0.1:9000/scale" },
+            CustomTool { name: "rollback_release", tier: "destructive", method: "POST", url: "http://127.0.0.1:9000/rollback" },
+        ],
+    }
+    assert(resolve_tool_tier(cfg, "generic", "http_get") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "sql_query") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "inspect_service") == "Read")
+    assert(resolve_tool_tier(cfg, "generic", "scale_service") == "Safe")
+    assert(resolve_tool_tier(cfg, "generic", "rollback_release") == "Destructive")
+    assert(resolve_tool_tier(cfg, "generic", "unknown_cmd") == "Destructive")
+}
+
+test "parse_config_json parses telemetry, custom tools, and custom headers cleanly" {
+    let raw = """
+    {
+      "temper_url": "http://127.0.0.1:18090/",
+      "llm_url": "http://127.0.0.1:18092/v1/chat/completions",
+      "llm_model": "test-model",
+      "compaction_threshold": 4,
+      "telemetry": {
+        "sql_url": "http://127.0.0.1:18123/",
+        "sql_database": "metrics"
+      },
+      "custom_tools": [
+        {
+          "name": "scale_service",
+          "tier": "safe",
+          "method": "POST",
+          "url": "http://127.0.0.1:9999/scale",
+          "headers": {"X-Caller-Role": "admin"}
+        }
+      ]
+    }
+    """
+    let cfg = parse_config_json(raw) catch { _ => { assert(false); return } }
+    assert(cfg.temper_url == "http://127.0.0.1:18090")
+    assert(cfg.telemetry.url == "http://127.0.0.1:18123")
+    assert(cfg.telemetry.database == "metrics")
+    assert(cfg.compaction_threshold == 4)
+    assert(cfg.custom_tools.len() == 1)
+    assert(cfg.custom_tools[0].headers.len() == 1)
+    assert(resolve_tool_tier(cfg, "generic", "scale_service") == "Safe")
+}
+
+test "parse_vault_lines parses KEY=VALUE and skips comments" {
+    let txt = "# local secrets\nHARNESS_LLM_API_KEY = test-key-123\n\nHARNESS_SQL_TOKEN=sql-tok\n"
+    let m = parse_vault_lines(txt)
+    assert((m.lookup("HARNESS_LLM_API_KEY") ?? "") == "test-key-123")
+    assert((m.lookup("HARNESS_SQL_TOKEN") ?? "") == "sql-tok")
+}
+
+test "parse_llm_response extracts fenced JSON tool calls and token usage" {
+    let resp = r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"action\":\"call_tool\",\"tool_name\":\"scale_service\",\"args\":{\"service\":\"checkout\",\"replicas\":4}}\n```"}}],"usage":{"prompt_tokens":120,"completion_tokens":35,"total_tokens":155}}"#
+    let d = parse_llm_response(resp)
+    assert(d.ok)
+    assert(d.action == "call_tool")
+    assert(d.tool_name == "scale_service")
+    assert(d.args_json.contains("\"replicas\":4"))
+    assert(d.tokens_used == 155)
+}
+
+test "parse_llm_response fails closed on malformed or non-object LLM output" {
+    let bad = r#"{"choices":[{"message":{"role":"assistant","content":"not json at all {broken"}}],"usage":{"total_tokens":10}}"#
+    assert(!parse_llm_response(bad).ok)
+    let arr = r#"{"choices":[{"message":{"role":"assistant","content":"[1,2,3]"}}],"usage":{"total_tokens":10}}"#
+    assert(!parse_llm_response(arr).ok)
+}
+
+test "is_safe_generic_url blocks cloud metadata SSRF and non-HTTP schemes" {
+    assert(is_safe_generic_url("https://status.example.com/health"))
+    assert(!is_safe_generic_url("http://169.254.169.254/latest/meta-data/"))
+    assert(!is_safe_generic_url("file:///etc/passwd"))
+}
