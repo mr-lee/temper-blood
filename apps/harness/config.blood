@@ -56,6 +56,11 @@ pub struct HarnessConfig {
     pub llm_api_key_env: str = "HARNESS_LLM_API_KEY",
     pub llm_auth_header: str = "Authorization",
     pub llm_auth_prefix: str = "Bearer ",
+    pub vlm_url: str = "",
+    pub vlm_model: str = "",
+    pub vlm_api_key: str = "",
+    pub vlm_api_key_env: str = "HARNESS_VLM_API_KEY",
+    pub visual_roots: Vec<str> = [],
     pub vault_file: str = "",
     pub poll_interval_ms: u64 = 5_000,
     pub max_steps_per_event: u64 = 4,
@@ -110,6 +115,10 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
         llm_api_key_env: text_or(root, "llm_api_key_env", "HARNESS_LLM_API_KEY"),
         llm_auth_header: text_or(root, "llm_auth_header", "Authorization"),
         llm_auth_prefix: text_or(root, "llm_auth_prefix", "Bearer "),
+        vlm_url: text_or(root, "vlm_url", ""),
+        vlm_model: text_or(root, "vlm_model", ""),
+        vlm_api_key: text_or(root, "vlm_api_key", ""),
+        vlm_api_key_env: text_or(root, "vlm_api_key_env", "HARNESS_VLM_API_KEY"),
         vault_file: text_or(root, "vault_file", ""),
         poll_interval_ms: u64_or(root, "poll_interval_ms", 5_000),
         max_steps_per_event: u64_or(root, "max_steps_per_event", 4),
@@ -183,6 +192,16 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
         }
     }
 
+    if root.get("visual_roots") is .Some(varr) && varr.is_array() {
+        let vit = varr.elems()
+        while vit.next(varr) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let norm = trim_trailing_slash(s)
+                if !norm.is_empty() { cfg.visual_roots.push(norm) }
+            }
+        }
+    }
+
     if cfg.poll_interval_ms < 100 { cfg.poll_interval_ms = 100 }
     if cfg.max_steps_per_event < 1 { cfg.max_steps_per_event = 1 }
     if cfg.compaction_threshold < 2 { cfg.compaction_threshold = 2 }
@@ -209,6 +228,8 @@ pub fn load_config(path: str) -> HarnessConfig needs { std.sys.Fs, std.sys.Env }
 
     cfg.temper_token = resolve_secret(cfg.temper_token, cfg.temper_token_env, vault)
     cfg.llm_api_key = resolve_secret(cfg.llm_api_key, cfg.llm_api_key_env, vault)
+    cfg.vlm_api_key = resolve_secret(cfg.vlm_api_key, cfg.vlm_api_key_env, vault)
+    if cfg.vlm_api_key.is_empty() { cfg.vlm_api_key = cfg.llm_api_key.clone() }
     cfg.telemetry.token = resolve_secret(cfg.telemetry.token, cfg.telemetry.token_env, vault)
     cfg
 }

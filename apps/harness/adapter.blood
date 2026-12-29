@@ -7,8 +7,8 @@
 /// tiered `custom_tools` webhooks, or by registering a custom compiled adapter here.
 namespace harness
 
-/// Capabilities needed for adapter execution (network + allowlisted local command runner).
-pub bundle ExecCaps = { NetReach, std.sys.Process }
+/// Capabilities needed for adapter execution (network + allowlisted local command runner + sandboxed FS).
+pub bundle ExecCaps = { NetReach, std.sys.Process, std.sys.Fs }
 
 priv const HTTP_TIMEOUT_MS: u64 = 20_000
 priv const MAX_RESP_BYTES: u64 = 4_194_304
@@ -91,7 +91,7 @@ pub fn resolve_tool_tier(cfg: HarnessConfig, adapter_name: str, tool_name: str) 
     "Destructive"
 }
 
-/// Evaluate a watch selector (`http`, `http_json`, `sql`, or `cmd`).
+/// Evaluate a watch selector (`http`, `http_json`, `sql`, `cmd`, or `visual`).
 pub fn evaluate_selector(
     cfg: HarnessConfig,
     _adapter_name: str,
@@ -106,6 +106,9 @@ pub fn evaluate_selector(
     }
     if kind == "cmd" || kind == "command" {
         return cmd_evaluate_selector(cfg, selector_spec, last_cursor)
+    }
+    if kind == "visual" || kind == "visual_oracle" {
+        return visual_evaluate_selector(cfg, selector_spec, last_cursor)
     }
     generic_evaluate_selector(selector_kind, selector_spec, last_cursor)
 }
@@ -164,7 +167,7 @@ pub fn execute_adapter_tool(
 priv fn generic_evaluate_selector(selector_kind: str, selector_spec: str, last_cursor: str) -> SelectorOutcome needs { NetReach } {
     let kind = ascii_lower(selector_kind.trim())
     if kind != "http" && kind != "http_json" {
-        return SelectorOutcome { ok: false, error: "generic adapter supports selector_kind 'http', 'http_json', 'sql', or 'cmd', got '$selector_kind'" }
+        return SelectorOutcome { ok: false, error: "generic adapter supports selector_kind 'http', 'http_json', 'sql', 'cmd', or 'visual', got '$selector_kind'" }
     }
     let url = selector_spec.trim().clone()
     let expect_field = "alert"

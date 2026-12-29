@@ -231,3 +231,76 @@ test "scan_and_redact handles multi-byte UTF-8 text and URLs without boundary tr
     assert(!r2.clean_text.contains("p@ss"))
     assert(r2.clean_text.contains("Note ·"))
 }
+
+test "visual_roots path sandboxing fails closed on empty roots, traversal, and prefix confusion" {
+    assert(!is_allowed_visual_path([], "/tmp/vis/shot.png"))
+    assert(!is_allowed_visual_path(["/tmp/vis"], "/tmp/vis/../etc/passwd"))
+    assert(!is_allowed_visual_path(["/tmp/vis"], "/tmp/vis2/shot.png"))
+    assert(!is_allowed_visual_path(["/tmp/vis"], ""))
+    assert(is_allowed_visual_path(["/tmp/vis/"], "/tmp/vis/shot.png"))
+    assert(is_allowed_visual_path(["/tmp/vis"], "/tmp/vis/sub/shot.png"))
+
+    assert(image_mime_for_path("/tmp/vis/a.PNG") == .Some("image/png"))
+    assert(image_mime_for_path("/tmp/vis/a.jpeg") == .Some("image/jpeg"))
+    assert(image_mime_for_path("/tmp/vis/a.webp") == .Some("image/webp"))
+    assert(image_mime_for_path("/tmp/vis/.env").is_none())
+    assert(image_mime_for_path("/tmp/vis/secret.txt").is_none())
+}
+
+test "visual_fingerprint is deterministic and sensitive to bytes and labels" {
+    let f1 = visual_fingerprint([("a.png", std.bytes.of_str("PNG1"))])
+    let f2 = visual_fingerprint([("a.png", std.bytes.of_str("PNG1"))])
+    let f3 = visual_fingerprint([("a.png", std.bytes.of_str("PNG2"))])
+    let f4 = visual_fingerprint([("b.png", std.bytes.of_str("PNG1"))])
+    assert(f1.len() == 64)
+    assert(f1 == f2)
+    assert(f1 != f3)
+    assert(f1 != f4)
+}
+
+test "parse_visual_verdict parses fenced JSON and fails closed on defects or missing passed" {
+    let ok_resp = r#"{"choices":[{"message":{"role":"assistant","content":"```json\n{\"passed\":true,\"summary\":\"Sharp contrast and clean drawer layout\",\"blocking_defects\":[]}\n```"}}],"usage":{"total_tokens":320}}"#
+    let v_ok = parse_visual_verdict(ok_resp)
+    assert(v_ok.ok && v_ok.passed && v_ok.blocking_defects.is_empty() && v_ok.tokens_used == 320)
+
+    // Contradictory passed=true with non-empty blocking_defects MUST fail closed!
+    let contra = r#"{"choices":[{"message":{"role":"assistant","content":"{\"passed\":true,\"summary\":\"mostly fine\",\"blocking_defects\":[\"header overlaps nav on 390px\"]}"}}]}"#
+    let v_bad = parse_visual_verdict(contra)
+    assert(v_bad.ok && !v_bad.passed && v_bad.blocking_defects.len() == 1)
+
+    let missing = r#"{"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"no verdict field\"}"}}]}"#
+    assert(!parse_visual_verdict(missing).ok)
+}
+
+test "parse_config_json parses vlm_url, vlm_model, and visual_roots" {
+    let raw = """
+    {
+      "temper_url": "http://127.0.0.1:18090",
+      "vlm_url": "http://127.0.0.1:18099/v1/chat/completions",
+      "vlm_model": "vision-oracle-v1",
+      "visual_roots": ["/tmp/renders/", "/var/tmp/ui-shots"]
+    }
+    """
+    let cfg = parse_config_json(raw) catch { _ => { assert(false); return } }
+    assert(cfg.vlm_url == "http://127.0.0.1:18099/v1/chat/completions")
+    assert(cfg.vlm_model == "vision-oracle-v1")
+    assert(cfg.visual_roots.len() == 2)
+    assert(cfg.visual_roots[0] == "/tmp/renders")
+}
+
+test "visual_evaluate_selector refuses empty visual_roots and non-read capture commands" {
+    provide { std.sys.Host } {
+        let empty_cfg = HarnessConfig {}
+        let r1 = visual_evaluate_selector(empty_cfg, r#"{"mode":"vlm","image_paths":["/tmp/a.png"]}"#, "")
+        assert(!r1.ok && r1.error.contains("visual_roots"))
+
+        let mut_cfg = HarnessConfig {
+            visual_roots: ["/tmp"],
+            command_tools: [
+                CommandTool { name: "mut_capture", tier: "safe", program: "/usr/bin/true", args: [] },
+            ],
+        }
+        let r2 = visual_evaluate_selector(mut_cfg, r#"{"mode":"vlm","command":"mut_capture","image_paths":["/tmp/a.png"]}"#, "")
+        assert(!r2.ok && r2.error.contains("non-read"))
+    }
+}

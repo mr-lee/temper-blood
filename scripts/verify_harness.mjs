@@ -74,7 +74,17 @@ async function main() {
 
   let phase = 'latency_spike';
   let llmTurn = 0;
+  let vlmCalls = 0;
   const toolCalls = [];
+
+  // Two distinct valid minimal PNG payloads (broken vs fixed visual state) for Scenario 6
+  const PNG_BROKEN = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc000000301010018dd8db00000000049454e44ae426082', 'hex');
+  const PNG_FIXED = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c6360f8cf00000102010023c620180000000049454e44ae426082', 'hex');
+  const visualDir = path.join(tmpDir, 'visual');
+  fs.mkdirSync(visualDir, { recursive: true });
+  const shotPath = path.join(visualDir, 'hero.png');
+  const vlmVerdictPath = path.join(visualDir, 'vlm-verdict.json');
+  fs.writeFileSync(shotPath, PNG_BROKEN);
 
   const mockServer = http.createServer((req, res) => {
     let body = '';
@@ -140,14 +150,40 @@ async function main() {
         return;
       }
 
-      // 4. Mock OpenAI-compatible S2 LLM
+      // 4. Mock OpenAI-compatible S2 LLM + Multimodal VLM
       if (req.method === 'POST' && p === '/v1/chat/completions') {
         const parsed = JSON.parse(body);
-        const userMsg = parsed.messages[1]?.content || '';
+        const userContent = parsed.messages[1]?.content;
+
+        // Multimodal VLM visual oracle request (`content` is an array containing `image_url` data URLs)
+        if (Array.isArray(userContent)) {
+          vlmCalls += 1;
+          const imgPart = userContent.find((part) => part.type === 'image_url');
+          assert(imgPart && typeof imgPart.image_url?.url === 'string' && imgPart.image_url.url.startsWith('data:image/png;base64,'),
+            'VLM request must include base64 data:image/png;base64,... image_url');
+          const rawB64 = imgPart.image_url.url.slice('data:image/png;base64,'.length);
+          const isFixed = rawB64 === PNG_FIXED.toString('base64');
+          const verdict = isFixed
+            ? { passed: true, summary: 'Hero layout aligned with crisp contrast', blocking_defects: [] }
+            : { passed: false, summary: 'Header overlaps badge on hero view', blocking_defects: ['header overlaps badge'] };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            id: `chatcmpl-vlm-${vlmCalls}`,
+            choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(verdict) } }],
+            usage: { prompt_tokens: 240, completion_tokens: 30, total_tokens: 270 },
+          }));
+          return;
+        }
+
+        const userMsg = userContent || '';
         llmTurn += 1;
 
         let decision;
-        if (userMsg.includes('bad_release_needs_rollback')) {
+        if (userMsg.includes('header overlaps badge')) {
+          decision = { action: 'done', verdict: 'resolved', summary: 'Logged visual regression defect from VLM oracle.' };
+        } else if (userMsg.includes('Hero layout aligned')) {
+          decision = { action: 'done', verdict: 'resolved', summary: 'Verified visual fix via multimodal Until watch.' };
+        } else if (userMsg.includes('bad_release_needs_rollback')) {
           if (!userMsg.includes('AwaitingApproval')) {
             decision = { action: 'call_tool', tool_name: 'rollback_release', args: { release: 'v2.4.1' } };
           } else {
@@ -237,6 +273,9 @@ async function main() {
       automaton_path: 'fixtures/agent_harness.blood',
       llm_url: `${mockUrl}/v1/chat/completions`,
       llm_model: 'mock-reasoner',
+      vlm_url: `${mockUrl}/v1/chat/completions`,
+      vlm_model: 'mock-vlm-oracle',
+      visual_roots: [visualDir],
       poll_interval_ms: 200,
       max_steps_per_event: 5,
       compaction_threshold: 3,
@@ -388,7 +427,88 @@ async function main() {
     assert(doneRb.fields.status === 'Succeeded' && doneRb.fields.approved_by_person === true, `expected Succeeded + approved_by_person, got ${JSON.stringify(doneRb)}`);
     console.log('[e2e] Scenario 5 PASS: destructive rollback blocked agent self-approval (403) and executed cleanly after human approval');
 
-    console.log(`\nALL 5 END-TO-END SCENARIOS PASSED! (LLM turns=${llmTurn}, tool calls=${toolCalls.length})`);
+    // Scenario 6: Native multimodal `visual` watch closed loop + <5ms fingerprint cursor cache + Until auto-retire + verdict mode
+    await runHarness([
+      'watch', 'add', '--config', cfgPath,
+      '--goal', 'checkout-ops',
+      '--id', 'w-visual-reg',
+      '--title', 'Visual craft regression watch',
+      '--kind', 'visual',
+      '--spec', JSON.stringify({
+        title: 'Hero view',
+        mode: 'vlm',
+        fire_on: 'fail',
+        image_paths: [shotPath],
+        verdict_path: vlmVerdictPath,
+        rubric: ['No overlapping header/badge', 'Clean legibility'],
+      }),
+      '--lifecycle', 'Forever',
+    ]);
+    await runHarness([
+      'watch', 'add', '--config', cfgPath,
+      '--goal', 'checkout-ops',
+      '--id', 'w-visual-fix',
+      '--title', 'Wait for visual fix',
+      '--kind', 'visual',
+      '--spec', JSON.stringify({
+        title: 'Hero view fix check',
+        mode: 'vlm',
+        fire_on: 'pass',
+        image_paths: [shotPath],
+        rubric: ['No overlapping header/badge'],
+      }),
+      '--lifecycle', 'Until',
+    ]);
+
+    // Tick 6: broken PNG -> w-visual-reg fires (VLM called), w-visual-fix stays Active (VLM called), verdict written with SHA fingerprint
+    const tick6 = JSON.parse(await runHarness(['tick', '--config', cfgPath]));
+    assert(tick6.events_emitted === 1 && tick6.events_handled === 1, `expected visual regression event handled, got ${JSON.stringify(tick6)}`);
+    assert(vlmCalls === 2, `expected 2 VLM calls on initial broken render, got ${vlmCalls}`);
+    assert(fs.existsSync(vlmVerdictPath), 'expected VLM mode to persist fingerprint-pinned verdict_path');
+    const savedFailVerdict = JSON.parse(fs.readFileSync(vlmVerdictPath, 'utf8'));
+    assert(savedFailVerdict.passed === false && savedFailVerdict.fingerprint.length === 64, `unexpected saved verdict: ${JSON.stringify(savedFailVerdict)}`);
+
+    // Tick 7: unchanged broken PNG -> BOTH watches hit SHA-256 last_cursor cache -> ZERO extra VLM calls!
+    const vlmBeforeCacheTick = vlmCalls;
+    const tick7 = JSON.parse(await runHarness(['tick', '--config', cfgPath]));
+    assert(tick7.events_emitted === 0, `expected 0 duplicate events on unchanged render, got ${JSON.stringify(tick7)}`);
+    assert(vlmCalls === vlmBeforeCacheTick, `expected 0 VLM calls on cached render fingerprint, got ${vlmCalls - vlmBeforeCacheTick}`);
+
+    // Fix the screenshot -> Tick 8: w-visual-reg passes silently, w-visual-fix fires AND auto-retires!
+    fs.writeFileSync(shotPath, PNG_FIXED);
+    const tick8 = JSON.parse(await runHarness(['tick', '--config', cfgPath]));
+    assert(tick8.events_emitted === 1 && tick8.events_handled === 1, `expected visual recovery event handled, got ${JSON.stringify(tick8)}`);
+    status = JSON.parse(await runHarness(['status', '--config', cfgPath]));
+    const fixWatch = status.watches.rows.find((r) => r.id === 'w-visual-fix');
+    assert(fixWatch && fixWatch.fields.status === 'Retired', `expected w-visual-fix Retired, got ${JSON.stringify(fixWatch)}`);
+    const savedPassVerdict = JSON.parse(fs.readFileSync(vlmVerdictPath, 'utf8'));
+    assert(savedPassVerdict.passed === true && savedPassVerdict.fingerprint !== savedFailVerdict.fingerprint,
+      `expected updated passing verdict fingerprint, got ${JSON.stringify(savedPassVerdict)}`);
+
+    // Verify `mode: "verdict"` accepts the SHA-pinned passing verdict and auto-retires an Until watch
+    await runHarness([
+      'watch', 'add', '--config', cfgPath,
+      '--goal', 'checkout-ops',
+      '--id', 'w-visual-verdict',
+      '--title', 'Verify SHA-pinned external visual verdict',
+      '--kind', 'visual',
+      '--spec', JSON.stringify({
+        title: 'External verdict gate',
+        mode: 'verdict',
+        fire_on: 'pass',
+        image_paths: [shotPath],
+        verdict_path: vlmVerdictPath,
+      }),
+      '--lifecycle', 'Until',
+    ]);
+    const tick9 = JSON.parse(await runHarness(['tick', '--config', cfgPath]));
+    assert(tick9.events_emitted === 1, `expected verdict-mode visual watch to fire, got ${JSON.stringify(tick9)}`);
+    status = JSON.parse(await runHarness(['status', '--config', cfgPath]));
+    const verdictWatch = status.watches.rows.find((r) => r.id === 'w-visual-verdict');
+    assert(verdictWatch && verdictWatch.fields.status === 'Retired', `expected w-visual-verdict Retired, got ${JSON.stringify(verdictWatch)}`);
+    console.log(`[e2e] Scenario 6 PASS: multimodal visual oracle watch, SHA-256 cursor cache (0 redundant VLM calls), Until auto-retire, and verdict mode verified (vlmCalls=${vlmCalls})`);
+
+    console.log(`\nALL 6 END-TO-END SCENARIOS PASSED! (LLM turns=${llmTurn}, VLM calls=${vlmCalls}, tool calls=${toolCalls.length})`);
   } finally {
     temperProc.kill('SIGTERM');
     mockServer.close();

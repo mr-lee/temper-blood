@@ -150,7 +150,7 @@ Available adapter tools:
 $tool_catalog
 Respond with ONLY one JSON object choosing the next action:
 - {"action":"call_tool","tool_name":"...","args":{...}}
-- {"action":"spawn_watch","watch_id":"...","watch_title":"...","selector_kind":"http|sql|cmd","selector_spec":"...","lifecycle":"Until|Once|ForDuration|Forever"}
+- {"action":"spawn_watch","watch_id":"...","watch_title":"...","selector_kind":"http|sql|cmd|visual","selector_spec":"...","lifecycle":"Until|Once|ForDuration|Forever"}
 - {"action":"retire_watch","watch_id":"...","summary":"..."}
 - {"action":"write_memory","memory_kind":"finding|action","memory_content":"..."}
 - {"action":"done","verdict":"resolved|no_action|awaiting_approval|escalated","summary":"..."}
@@ -203,4 +203,207 @@ $step_history
         return AgentDecision { ok: false, error: "LLM HTTP ${resp.status}: ${truncate_text(body.trim(), 200)}" }
     }
     parse_llm_response(body)
+}
+
+// ============================================================================
+// Multimodal Visual Oracle (OpenAI-compatible `image_url` data URLs)
+// ============================================================================
+
+/// Base64-encoded image attachment sent to a multimodal VLM endpoint.
+@derive(Eq, Show)
+pub struct VisualImage {
+    pub label: str,
+    pub mime: str,
+    pub base64: str,
+}
+
+/// Structured pass/fail verdict returned by `ask_visual_oracle`.
+@derive(Eq, Show)
+pub struct VisualVerdict {
+    pub ok: bool = false,
+    pub passed: bool = false,
+    pub summary: str = "",
+    pub blocking_defects: Vec<str> = [],
+    pub tokens_used: i64 = 0,
+    pub error: str = "",
+}
+
+/// Return the strict image MIME type for an allowlisted image extension, or `.None` to fail closed.
+pub fn image_mime_for_path(path: str) -> Option<str> {
+    let low = ascii_lower(path.trim())
+    if low.ends_with(".png") { return .Some("image/png") }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return .Some("image/jpeg") }
+    if low.ends_with(".webp") { return .Some("image/webp") }
+    if low.ends_with(".gif") { return .Some("image/gif") }
+    .None
+}
+
+/// Parse an OpenAI `/v1/chat/completions` JSON response into a fail-closed `VisualVerdict`.
+pub fn parse_visual_verdict(raw_body: str) -> VisualVerdict {
+    let doc = std.json.Doc.parse(raw_body) catch {
+        std.json.Bad { .. } => return VisualVerdict { ok: false, error: "VLM returned non-JSON response" },
+    }
+    let root = doc.root()
+    let tokens: i64 = if root.get("usage") is .Some(u) {
+        i64_or(u, "total_tokens", i64_or(u, "prompt_tokens", 0) + i64_or(u, "completion_tokens", 0))
+    } else {
+        0
+    }
+
+    let content = ""
+    if root.get("choices") is .Some(choices) && choices.is_array() {
+        if choices.at(0) is .Some(c0) {
+            if c0.get("message") is .Some(msg) {
+                content = text_or(msg, "content", "")
+            }
+        }
+    }
+    let json_text = extract_json_object(content)
+    let vdoc = std.json.Doc.parse(json_text) catch {
+        std.json.Bad { .. } => return VisualVerdict {
+            ok: false,
+            tokens_used: tokens,
+            error: "VLM response did not contain a valid JSON verdict object",
+        },
+    }
+    let v = vdoc.root()
+    if !v.is_object() {
+        return VisualVerdict {
+            ok: false,
+            tokens_used: tokens,
+            error: "VLM JSON verdict must be an object",
+        }
+    }
+
+    let passed = false
+    if v.get("passed") is .Some(pn) {
+        let .Some(b) = pn.as_bool() else {
+            return VisualVerdict { ok: false, tokens_used: tokens, error: "VLM 'passed' field must be a boolean" }
+        }
+        passed = b
+    } else if v.get("ok") is .Some(on) {
+        let .Some(b) = on.as_bool() else {
+            return VisualVerdict { ok: false, tokens_used: tokens, error: "VLM 'ok' field must be a boolean" }
+        }
+        passed = b
+    } else {
+        return VisualVerdict {
+            ok: false,
+            tokens_used: tokens,
+            error: "VLM JSON verdict must include boolean 'passed' or 'ok'",
+        }
+    }
+
+    let defects: Vec<str> = []
+    if v.get("blocking_defects") is .Some(darr) && darr.is_array() {
+        let it = darr.elems()
+        while it.next(darr) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { defects.push(t.clone()) }
+            }
+        }
+    }
+    // Fail closed: any non-empty blocking_defects list forces passed=false.
+    if !defects.is_empty() { passed = false }
+
+    VisualVerdict {
+        ok: true,
+        passed,
+        summary: text_or(v, "summary", ""),
+        blocking_defects: defects,
+        tokens_used: tokens,
+    }
+}
+
+/// Evaluate one or more rendered screenshots (and optional reference images) against a rubric
+/// using an OpenAI-compatible multimodal `/v1/chat/completions` VLM endpoint.
+pub fn ask_visual_oracle(
+    cfg: HarnessConfig,
+    title: str,
+    rubric: Vec<str>,
+    images: Vec<VisualImage>,
+    refs: Vec<VisualImage>,
+) -> VisualVerdict needs { NetReach } {
+    let url = if !cfg.vlm_url.trim().is_empty() { cfg.vlm_url.trim().clone() } else { cfg.llm_url.trim().clone() }
+    let model = if !cfg.vlm_model.trim().is_empty() { cfg.vlm_model.trim().clone() } else { cfg.llm_model.trim().clone() }
+    let api_key = if !cfg.vlm_api_key.trim().is_empty() { cfg.vlm_api_key.trim().clone() } else { cfg.llm_api_key.trim().clone() }
+    if url.is_empty() {
+        return VisualVerdict { ok: false, error: "neither vlm_url nor llm_url is configured" }
+    }
+    if images.is_empty() {
+        return VisualVerdict { ok: false, error: "visual oracle requires at least one rendered image" }
+    }
+
+    let rubric_buf = std.bytes.Bytes.new()
+    if rubric.is_empty() {
+        rubric_buf.push_str("- Verify layout integrity (no clipped text, overlap, broken overflow, or blank regions).\n")
+        rubric_buf.push_str("- Verify visual craft, legibility, contrast, and expected surfaces/assets.\n")
+    } else {
+        for r in rubric {
+            rubric_buf.push_str("- $r\n")
+        }
+    }
+    let rubric_text = rubric_buf.to_str() ?? ""
+
+    let system_prompt = """
+You are a strict multimodal visual-craft oracle inside the Temper-Blood Agent Harness.
+Inspect every attached rendered view carefully against the rubric (and any reference images).
+Respond with ONLY one JSON object:
+{"passed": true|false, "summary": "concise visual assessment", "blocking_defects": ["specific defect 1", ...]}
+If ANY rubric item fails or has a clear visual defect (overlap, clipping, blank panel, missing texture, unreadable contrast), set "passed": false and list each concrete defect in "blocking_defects".
+"""
+
+    let parts: Vec<str> = []
+    let intro = "Visual audit: $title\nRubric:\n$rubric_text\nInspect the attached image(s) and return your JSON verdict."
+    parts.push(json_object([("type", quoted("text")), ("text", quoted(intro))]))
+
+    for rf in refs {
+        parts.push(json_object([("type", quoted("text")), ("text", quoted("Reference image: ${rf.label}"))]))
+        let img_obj = json_object([("url", quoted("data:${rf.mime};base64,${rf.base64}"))])
+        parts.push(json_object([("type", quoted("image_url")), ("image_url", img_obj)]))
+    }
+    for im in images {
+        parts.push(json_object([("type", quoted("text")), ("text", quoted("Rendered view: ${im.label}"))]))
+        let img_obj = json_object([("url", quoted("data:${im.mime};base64,${im.base64}"))])
+        parts.push(json_object([("type", quoted("image_url")), ("image_url", img_obj)]))
+    }
+
+    let messages = json_array([
+        json_object([("role", quoted("system")), ("content", quoted(system_prompt))]),
+        json_object([("role", quoted("user")), ("content", json_array(parts))]),
+    ])
+    let req_body = json_object([
+        ("model", quoted(model)),
+        ("temperature", "0"),
+        ("messages", messages),
+    ])
+
+    let headers: Vec<temper_remote.Header> = [
+        temper_remote.Header { name: "Content-Type", value: "application/json" },
+        temper_remote.Header { name: "Accept", value: "application/json" },
+    ]
+    if !api_key.is_empty() && !cfg.llm_auth_header.trim().is_empty() {
+        headers.push(temper_remote.Header {
+            name: cfg.llm_auth_header.trim().clone(),
+            value: "${cfg.llm_auth_prefix}$api_key",
+        })
+    }
+
+    let resp = temper_remote.send_http(temper_remote.HttpRequest {
+        method: "POST",
+        url,
+        headers,
+        body: std.bytes.of_str(req_body),
+        timeout_ms: LLM_TIMEOUT_MS,
+        max_response_bytes: LLM_MAX_BYTES,
+    }) catch { e => return VisualVerdict { ok: false, error: "VLM transport error: $e" } }
+
+    let body = std.Vec.to_str(resp.body) catch {
+        std.Malformed { .. } => return VisualVerdict { ok: false, error: "VLM returned non-UTF-8 response" },
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return VisualVerdict { ok: false, error: "VLM HTTP ${resp.status}: ${truncate_text(body.trim(), 200)}" }
+    }
+    parse_visual_verdict(body)
 }

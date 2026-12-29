@@ -12,7 +12,7 @@ temper-blood-harness: standalone governed persistent agent & watch harness
       Start a persistent root GoalLoop.
 
   temper-blood-harness watch add --config <file> --goal <goal_id> --id <watch_id>
-      --title <title> --kind <http|sql|cmd> --spec <spec>
+      --title <title> --kind <http|sql|cmd|visual> --spec <spec>
       [--lifecycle Forever|Until|ForDuration|Once] [--interval N] [--max-firings N]
       Attach a permanent or ephemeral watch ("whisker") to a GoalLoop.
 
