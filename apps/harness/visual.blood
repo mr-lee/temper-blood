@@ -115,7 +115,7 @@ priv fn build_visual_diff_context(
             for (label, key_path, mime, cur_bytes) in loaded_images {
                 let prev_file = "$prev_dir/${safe_prev_name(label, key_path)}"
                 let cur_sha = std.enc.hex_str(std.crypto.sha256(cur_bytes.view_of()))
-                if resolve_visual_path(resolved_roots.clone(), prev_file, true) is .Ok(real_pf) {
+                if resolve_visual_path(resolved_roots, prev_file, true) is .Ok(real_pf) {
                     if read_bounded_file(real_pf, MAX_VISUAL_IMAGE_BYTES) is .Ok(prev_bytes) {
                         let prev_sha = std.enc.hex_str(std.crypto.sha256(prev_bytes.view_of()))
                         if prev_sha == cur_sha {
@@ -161,13 +161,13 @@ priv fn persist_visual_history_and_prev(
     let .Some(raw_vdir) = parent_dir(verdict_path) else { return }
     let resolved_roots = resolve_visual_roots(roots)
     let vdir = std.sys.Fs.resolve(raw_vdir) catch { std.sys.IoError { .. } => raw_vdir }
-    if !is_allowed_visual_path(resolved_roots.clone(), vdir) { return }
+    if !is_allowed_visual_path(resolved_roots, vdir) { return }
 
     let stem = verdict_stem(verdict_path)
 
     // 1. Update `<stem>.history.jsonl` (strictly inside `resolved_roots`, preserving existing file on read error).
     let hist_path = "$vdir/$stem.history.jsonl"
-    if resolve_visual_path(resolved_roots.clone(), hist_path, false) is .Ok(real_hp) {
+    if resolve_visual_path(resolved_roots, hist_path, false) is .Ok(real_hp) {
         let lines: Vec<str> = []
         let read_ok = true
         if (std.sys.Fs.exists(real_hp) ?? false) {
@@ -206,18 +206,27 @@ priv fn persist_visual_history_and_prev(
                 buf.push_str(lines[i])
                 buf.push_str("\n")
             }
-            let _ = try std.sys.Fs.write_atomic(real_hp, buf.view_of())
+            match (try std.sys.Fs.write_atomic(real_hp, buf.view_of())) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
         }
     }
 
     // 2. Snapshot current renders into `<vdir>/.visual_prev_<stem>/` for automatic BEFORE/AFTER diffing.
     let prev_dir = "$vdir/.visual_prev_$stem"
-    if is_allowed_visual_path(resolved_roots.clone(), prev_dir) {
-        let _ = std.sys.Fs.create_dir_mode(prev_dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
-        for (label, key_path, _mime, bytes) in loaded_images {
-            let dst = "$prev_dir/${safe_prev_name(label, key_path)}"
-            if resolve_visual_path(resolved_roots.clone(), dst, false) is .Ok(real_dst) {
-                let _ = try std.sys.Fs.write_atomic(real_dst, bytes.view_of())
+    if is_allowed_visual_path(resolved_roots, prev_dir) {
+        let dir_ready: bool = (try std.sys.Fs.create_dir_mode(prev_dir, 0o700u32)).is_ok()
+            || (std.sys.Fs.exists(prev_dir) ?? false)
+        if dir_ready {
+            for (label, key_path, _mime, bytes) in loaded_images {
+                let dst = "$prev_dir/${safe_prev_name(label, key_path)}"
+                if resolve_visual_path(resolved_roots, dst, false) is .Ok(real_dst) {
+                    match (try std.sys.Fs.write_atomic(real_dst, bytes.view_of())) {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                }
             }
         }
     }
@@ -391,13 +400,13 @@ priv fn str_array_in(root: std.json.DocNode, field: str) -> Vec<str> {
 /// JSON `selector_spec`:
 /// ```json
 /// {
-///   "title": "Krasis Web Console visual craft",
+///   "title": "Web Console visual craft",
 ///   "command": "capture_ui",
 ///   "image_paths": ["/abs/root/desktop.png", "/abs/root/mobile.png"],
 ///   "reference_paths": ["/abs/root/ref.png"],
 ///   "artifact_path": "/abs/root/index.html",
 ///   "verdict_path": "/abs/root/verdict.json",
-///   "rubric": ["Zero overlapping labels", "Watch Inspector drawer legible"],
+///   "rubric": ["Zero overlapping labels", "Inspector drawer legible"],
 ///   "mode": "vlm",
 ///   "fire_on": "fail",
 ///   "retire_on_match": false,
@@ -578,7 +587,7 @@ pub fn visual_evaluate_selector(
             }
         }
 
-        let diff_ctx = build_visual_diff_context(cfg.visual_roots, resolved_verdict_path, loaded_images.clone())
+        let diff_ctx = build_visual_diff_context(cfg.visual_roots, resolved_verdict_path, loaded_images)
 
         let imgs: Vec<VisualImage> = []
         for (label, _key_path, mime, bytes) in loaded_images {
@@ -589,7 +598,7 @@ pub fn visual_evaluate_selector(
             })
         }
 
-        let v = ask_visual_oracle(cfg, title, rubric, imgs, refs, diff_ctx.clone())
+        let v = ask_visual_oracle(cfg, title, rubric, imgs, refs, diff_ctx)
         if !v.ok {
             return SelectorOutcome {
                 ok: false,

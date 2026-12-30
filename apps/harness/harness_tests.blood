@@ -319,7 +319,7 @@ test "parse_llm_response and parse_visual_verdict extract OpenAI and Anthropic p
 test "visual before/after diffing isolates subdirs, multi-verdict stems, and persists history" {
     provide { std.sys.Host } {
         let dir = "/tmp/temper-harness-vis-diff-test-${std.sys.Clock.now()}"
-        let _ = std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
+        assert((try std.sys.Fs.make_dir_all(dir)).is_ok())
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
 
         let vp = "$dir/verdict.json"
@@ -334,7 +334,7 @@ test "visual before/after diffing isolates subdirs, multi-verdict stems, and per
             ("hero.png", "$dir/desktop/hero.png", "image/png", std.slice.to_vec(img1.view_of())),
             ("hero.png", "$dir/mobile/hero.png", "image/png", std.slice.to_vec(img2.view_of())),
         ]
-        persist_visual_history_and_prev(roots.clone(), vp.clone(), v1_json.clone(), v1_imgs)
+        persist_visual_history_and_prev(roots, vp, v1_json, v1_imgs)
 
         // Modify desktop/hero.png while leaving mobile/hero.png byte-identical.
         let img1_v2 = std.bytes.of_str("PNG-VIEW-1-V2-FIXED")
@@ -342,14 +342,14 @@ test "visual before/after diffing isolates subdirs, multi-verdict stems, and per
             ("hero.png", "$dir/desktop/hero.png", "image/png", std.slice.to_vec(img1_v2.view_of())),
             ("hero.png", "$dir/mobile/hero.png", "image/png", std.slice.to_vec(img2.view_of())),
         ]
-        let diff = build_visual_diff_context(roots.clone(), vp, v2_imgs)
+        let diff = build_visual_diff_context(roots, vp, v2_imgs)
         assert(diff.has_prev && !diff.prev_passed)
         assert(diff.prev_defects.len() == 1 && diff.prev_defects[0] == "header overlaps nav")
         assert(diff.changed_views.len() == 1 && diff.changed_views[0] == "hero.png")
         assert(diff.unchanged_views.len() == 1 && diff.unchanged_views[0] == "hero.png")
         assert(diff.prev_images.len() == 1 && diff.prev_images[0].label == "hero.png")
 
-        let hist_raw = std.sys.Fs.read_text("$dir/verdict.history.jsonl") catch { _ => "" }
+        let hist_raw = (try std.sys.Fs.read_text("$dir/verdict.history.jsonl")).ok() ?? ""
         assert(hist_raw.contains("clipped header"))
     }
 }
@@ -408,7 +408,7 @@ test "adversarial redaction catches compound env vars, headers, JWTs, and ignore
 test "visual verdict mode rejects contradictory ok=true/passed=false and stale image hash override" {
     provide { std.sys.Host } {
         let dir = "/tmp/temper-harness-verdict-adv-${std.sys.Clock.now()}"
-        let _ = std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
+        assert((try std.sys.Fs.make_dir_all(dir)).is_ok())
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
 
         let art = "$dir/app.html"
@@ -438,11 +438,11 @@ test "visual verdict mode rejects contradictory ok=true/passed=false and stale i
             ("image_paths", json_array([quoted(img)])),
             ("verdict_path", quoted(vp)),
         ])
-        let r1 = visual_evaluate_selector(cfg.clone(), spec.clone(), "")
+        let r1 = visual_evaluate_selector(cfg.clone(), spec, "")
         assert(r1.ok && !r1.matched)
 
         // 2. Contradictory ok=true with passed=false MUST fail even with exact matching bundle fingerprint!
-        let real_img = std.sys.Fs.resolve(img) catch { _ => img.clone() }
+        let real_img = (try std.sys.Fs.resolve(img)).ok() ?? img.clone()
         let bundle_sha = visual_fingerprint([
             ("artifact:app.html", std.slice.to_vec(art_bytes.view_of())),
             ("img:$real_img", std.slice.to_vec(img_bytes.view_of())),

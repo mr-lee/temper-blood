@@ -367,7 +367,10 @@ priv fn is_safe_http_target(cfg: HarnessConfig, url: str) -> bool needs { std.sy
     if parse_any_ipv4(host).is_some() || (try std.sys.Ipv6Addr.parse(host)).is_ok() {
         return true
     }
-    let addrs = std.sys.Dns.resolve(host) catch { _ => return false }
+    let addrs = match (try std.sys.Dns.resolve(host)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
     if addrs.is_empty() { return false }
     for addr in addrs {
         if is_blocked_ip_str(addr, allow_private) { return false }
