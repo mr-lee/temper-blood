@@ -36,15 +36,15 @@
 @temper.statement("permit agent on ToolAction read *")
 
 // --- GoalLoop policies ---
-@temper.statement("permit person on GoalLoop moves [create, begin_investigation, finish_investigation, begin_compaction, finish_compaction, record_security_alert, release_watch, pause, resume, complete]")
+@temper.statement("permit person on GoalLoop moves [create, begin_investigation, finish_investigation, abort_investigation, begin_compaction, finish_compaction, abort_compaction, record_watch_tokens, record_security_alert, release_watch, pause, resume, complete]")
 @temper.statement("permit role(owner) on GoalLoop moves [release_watch]")
-@temper.statement("permit agent_kind(reasoner) on GoalLoop moves [begin_investigation, finish_investigation, begin_compaction, finish_compaction, record_security_alert]")
-@temper.statement("permit agent_kind(watcher) on GoalLoop moves [record_security_alert]")
+@temper.statement("permit agent_kind(reasoner) on GoalLoop moves [begin_investigation, finish_investigation, abort_investigation, begin_compaction, finish_compaction, abort_compaction, record_watch_tokens, record_security_alert]")
+@temper.statement("permit agent_kind(watcher) on GoalLoop moves [record_watch_tokens, record_security_alert]")
 
 // --- Watch policies ---
-@temper.statement("permit person on Watch moves [create, record_poll, fire_match, complete_firing, record_error, retire, expire]")
+@temper.statement("permit person on Watch moves [create, record_poll, fire_match, complete_firing, rollback_firing, record_error, retire, expire]")
 @temper.statement("permit role(owner) on Watch moves [expire]")
-@temper.statement("permit agent_kind(watcher) on Watch moves [record_poll, fire_match, complete_firing, record_error, retire, expire]")
+@temper.statement("permit agent_kind(watcher) on Watch moves [record_poll, fire_match, complete_firing, rollback_firing, record_error, retire, expire]")
 @temper.statement("permit agent_kind(reasoner) on Watch moves [create, retire, expire]")
 
 // --- WatchEvent policies ---
@@ -309,6 +309,37 @@ impl GoalLoop {
     }
 
     @temper.action
+    pub fn abort_investigation(mut self, reason: String) {
+        if self.status != GoalStatus.Investigating {
+            fail "GoalLoop must be Investigating to abort."
+        }
+        self.last_summary = reason
+        self.status = GoalStatus.Active
+    }
+
+    @temper.action
+    pub fn record_watch_tokens(
+        mut self,
+        tokens_delta: i64,
+        cache_read_delta: i64,
+        cache_write_delta: i64,
+    ) {
+        if self.status == GoalStatus.Completed {
+            fail "Cannot record tokens on a Completed goal."
+        }
+        if tokens_delta < 0 || cache_read_delta < 0 || cache_write_delta < 0 {
+            fail "Token deltas cannot be negative."
+        }
+        if self.tokens_used + tokens_delta > self.token_budget {
+            self.tokens_used = self.token_budget
+        } else {
+            self.tokens_used = self.tokens_used + tokens_delta
+        }
+        self.cache_read_tokens = self.cache_read_tokens + cache_read_delta
+        self.cache_write_tokens = self.cache_write_tokens + cache_write_delta
+    }
+
+    @temper.action
     pub fn release_watch(mut self, ctx: temper.Context) {
         if !ctx.by_message() {
             fail "Only an expiring Watch message may call release_watch."
@@ -337,6 +368,15 @@ impl GoalLoop {
         self.memory_entries = retained_entries
         self.compaction_gen = self.compaction_gen + 1
         self.last_summary = summary
+        self.status = GoalStatus.Active
+    }
+
+    @temper.action
+    pub fn abort_compaction(mut self, reason: String) {
+        if self.status != GoalStatus.Compacting {
+            fail "GoalLoop must be Compacting to abort."
+        }
+        self.last_summary = reason
         self.status = GoalStatus.Active
     }
 
@@ -387,14 +427,20 @@ impl GoalLoop {
         self.tokens_used >= 0 && self.tokens_used <= self.token_budget
     }
 
-    @temper.invariant("Active child watches never drop below zero or exceed the hard ceiling of 64.")
+    @temper.invariant("Active child watches never drop below zero or exceed max_watches / hard ceiling of 64.")
     pub fn watches_within_bound(self) -> bool {
-        self.active_watches >= 0 && self.active_watches <= 64
+        self.active_watches >= 0
+            && self.active_watches <= 64
+            && (self.max_watches <= 0 || self.active_watches <= self.max_watches)
     }
 
-    @temper.invariant("Memory, compaction, and security alert counters are never negative.")
+    @temper.invariant("Memory, compaction, cache token, and security alert counters are never negative.")
     pub fn counters_non_negative(self) -> bool {
-        self.memory_entries >= 0 && self.compaction_gen >= 0 && self.security_alerts >= 0
+        self.memory_entries >= 0
+            && self.compaction_gen >= 0
+            && self.security_alerts >= 0
+            && self.cache_read_tokens >= 0
+            && self.cache_write_tokens >= 0
     }
 }
 
@@ -499,12 +545,31 @@ impl Watch {
     }
 
     @temper.action
+    pub fn rollback_firing(mut self, prev_cursor: String, err_msg: String) {
+        if self.status != WatchStatus.Evaluating {
+            fail "Watch must be Evaluating to rollback firing."
+        }
+        if self.firings > 0 {
+            self.firings = self.firings - 1
+        }
+        self.last_cursor = prev_cursor
+        self.last_error = err_msg
+        self.status = WatchStatus.Active
+    }
+
+    @temper.action
     pub fn record_error(mut self, err_msg: String) {
         if self.status != WatchStatus.Active && self.status != WatchStatus.Evaluating {
             fail "Cannot record error on an inactive watch."
         }
         self.last_error = err_msg
-        self.status = WatchStatus.Active
+        if self.status == WatchStatus.Evaluating && self.firings >= self.max_firings {
+            self.status = WatchStatus.Retired
+            temper.cancel_timer("expire_watch")
+            temper.send(GoalLoop, self.goal, "release_watch", {})
+        } else {
+            self.status = WatchStatus.Active
+        }
     }
 
     @temper.says("Retire watch")
@@ -604,8 +669,8 @@ impl MemoryEntry {
         redaction_checked: bool,
         contains_secret: bool,
     ) -> MemoryEntry {
-        if goal.status == GoalStatus.Completed || goal.status == GoalStatus.Paused {
-            fail "Cannot write memory to a Paused or Completed goal."
+        if goal.status == GoalStatus.Completed || goal.status == GoalStatus.Paused || goal.status == GoalStatus.Compacting {
+            fail "Cannot write memory to a Paused, Compacting, or Completed goal."
         }
         if !redaction_checked {
             fail "MemoryEntry requires redaction_checked == true before persisting."
@@ -630,6 +695,9 @@ impl MemoryEntry {
 
     @temper.action
     pub fn quarantine_secret(mut goal: GoalLoop, rule_name: String, safe_summary: String) -> MemoryEntry {
+        if goal.status == GoalStatus.Completed {
+            fail "Cannot quarantine secret on a Completed goal."
+        }
         goal.security_alerts = goal.security_alerts + 1
         goal.last_summary = safe_summary
         MemoryEntry {

@@ -63,6 +63,6 @@ Approve a pending destructive action as a human operator:
 # Unit tests, static check, and lint
 blood check apps/harness && blood test apps/harness && blood lint apps/harness
 
-# Standalone 5-scenario end-to-end verification
+# Standalone 6-scenario end-to-end verification (including multimodal visual oracle watches)
 node scripts/verify_harness.mjs
 ```

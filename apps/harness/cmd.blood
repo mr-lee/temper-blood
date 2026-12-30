@@ -40,32 +40,56 @@ pub fn resolve_command_args(ct: CommandTool, args_json: str) -> Result<Vec<str>,
     .Ok(argv)
 }
 
+/// Build a minimal, secret-free child environment from safe baseline keys + explicit `extra_keys`.
+/// Prevents parent credentials (`HARNESS_LLM_API_KEY`, `HARNESS_VLM_API_KEY`, `HARNESS_SQL_TOKEN`,
+/// `TEMPER_AUTH_TOKEN`, cloud secrets) from leaking into spawned subprocesses.
+pub fn build_filtered_child_env(extra_keys: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let allow: Vec<str> = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "CHROME_BIN"]
+    for k in extra_keys {
+        let kt = k.trim()
+        if !kt.is_empty() { allow.push(kt.clone()) }
+    }
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for k in allow {
+        if seen.lookup(k).is_some() { continue }
+        seen.insert(k.clone(), true)
+        if std.sys.Env.var(k) is .Some(v) {
+            out.push("$k=$v")
+        }
+    }
+    out
+}
+
 /// Execute an allowlisted local `CommandTool` directly via `std.sys.Process` (no shell).
-pub fn run_command_tool(ct: CommandTool, args_json: str) -> ToolOutcome needs { std.sys.Process } {
+pub fn run_command_tool(ct: CommandTool, args_json: str) -> ToolOutcome needs { std.sys.Process, std.sys.Env } {
     let argv = match resolve_command_args(ct, args_json) {
         .Ok(v) => v,
-        .Err(e) => return ToolOutcome { ok: false, error: e },
+        .Err(e) => return ToolOutcome { ok: false, exec_failed: true, error: e },
     }
     let quiet = std.sys.ignore_sigpipe_scoped() catch {
-        std.os.Errno { code } => return ToolOutcome { ok: false, error: "sigpipe guard error $code" },
+        std.os.Errno { code } => return ToolOutcome { ok: false, exec_failed: true, error: "sigpipe guard error $code" },
     }
     defer std.sys.SigpipeGuard.restore(move quiet)
 
-    let timeout_ns: u64 = ct.timeout_ms * 1_000_000
+    let clamped_ms = if ct.timeout_ms > 600_000 { 600_000 } else { ct.timeout_ms }
+    let timeout_ns: u64 = clamped_ms * 1_000_000
+    let child_env = build_filtered_child_env(ct.env_keys)
     let child = std.sys.spawn_stdin(std.sys.Command {
         program: ct.program.clone(),
         args: argv,
         cwd: ct.cwd.clone(),
+        env: .Some(child_env),
         stdout: .Capture,
         stderr: .Capture,
         timeout_ns,
     }) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return ToolOutcome { ok: false, error: "command '${ct.name}' timed out after ${ct.timeout_ms}ms" },
-        std.sys.IoError { path, .. } => return ToolOutcome { ok: false, error: "failed to spawn '${ct.name}' ($path)" },
+        std.sys.IoError { kind: .TimedOut, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "command '${ct.name}' timed out after ${clamped_ms}ms" },
+        std.sys.IoError { path, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "failed to spawn '${ct.name}' ($path)" },
     }
     let out = std.sys.PipeChild.close(move child) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return ToolOutcome { ok: false, error: "command '${ct.name}' timed out after ${ct.timeout_ms}ms" },
-        std.sys.IoError { path, .. } => return ToolOutcome { ok: false, error: "command '${ct.name}' I/O error ($path)" },
+        std.sys.IoError { kind: .TimedOut, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "command '${ct.name}' timed out after ${clamped_ms}ms" },
+        std.sys.IoError { path, .. } => return ToolOutcome { ok: false, exec_failed: true, error: "command '${ct.name}' I/O error ($path)" },
     }
 
     let combined = if out.stderr.trim().is_empty() {
@@ -75,13 +99,15 @@ pub fn run_command_tool(ct: CommandTool, args_json: str) -> ToolOutcome needs { 
     } else {
         "${out.stdout.trim()}\n--- stderr ---\n${out.stderr.trim()}"
     }
-    let capped = truncate_text(combined, MAX_CMD_OUT_BYTES)
+    // Redact BEFORE truncating so secrets are never sliced across a truncation boundary.
+    let rep = scan_and_redact(combined)
+    let capped = truncate_text(rep.clean_text, MAX_CMD_OUT_BYTES)
 
     match out.status {
-        .Code { code: 0 } => ToolOutcome { ok: true, output: capped },
-        .Code { code } => ToolOutcome { ok: false, output: capped, error: "command '${ct.name}' exited with code $code" },
-        .Signal { number } => ToolOutcome { ok: false, output: capped, error: "command '${ct.name}' killed by signal $number" },
-        .Unknown => ToolOutcome { ok: false, output: capped, error: "command '${ct.name}' terminated with unknown status" },
+        .Code { code: 0 } => ToolOutcome { ok: true, output: capped, redacted: rep.has_secret, secret_rule: rep.rule },
+        .Code { code } => ToolOutcome { ok: false, output: capped, redacted: rep.has_secret, secret_rule: rep.rule, error: "command '${ct.name}' exited with code $code" },
+        .Signal { number } => ToolOutcome { ok: false, output: capped, redacted: rep.has_secret, secret_rule: rep.rule, error: "command '${ct.name}' killed by signal $number" },
+        .Unknown => ToolOutcome { ok: false, output: capped, redacted: rep.has_secret, secret_rule: rep.rule, error: "command '${ct.name}' terminated with unknown status" },
     }
 }
 
@@ -93,7 +119,7 @@ pub fn cmd_evaluate_selector(
     cfg: HarnessConfig,
     selector_spec: str,
     last_cursor: str,
-) -> SelectorOutcome needs { std.sys.Process } {
+) -> SelectorOutcome needs { std.sys.Process, std.sys.Env } {
     let spec = selector_spec.trim().clone()
     let cmd_name = spec.clone()
     let fire_on = "nonzero"
@@ -126,6 +152,9 @@ pub fn cmd_evaluate_selector(
     let res = run_command_tool(ct, "{}")
     let clean_out = scan_and_redact(res.output).clean_text
     let clean_err = scan_and_redact(res.error).clean_text
+    if res.exec_failed {
+        return SelectorOutcome { ok: false, error: clean_err }
+    }
     let matched = if fire_on == "zero" { res.ok } else { !res.ok }
     let retire_until = if retire_set { retire_on_match } else { fire_on == "zero" }
     let detail = if !clean_out.is_empty() { clean_out } else { clean_err }

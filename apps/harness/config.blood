@@ -7,7 +7,8 @@ pub struct ConfigError { pub why: str }
 
 /// Custom HTTP webhook tool declared in config for the generic adapter.
 /// Supports optional static headers and `Idempotency-Key` forwarding on writes.
-@derive(Eq, Show)
+/// Intentionally omits `Show` because `headers` may carry credentials.
+@derive(Eq)
 pub struct CustomTool {
     pub name: str = "",
     pub tier: str = "read",
@@ -28,6 +29,7 @@ pub struct CommandTool {
     pub cwd: str = "",
     pub timeout_ms: u64 = 60_000,
     pub allow_extra_args: bool = false,
+    pub env_keys: Vec<str> = [],
     pub description: str = "",
 }
 
@@ -37,8 +39,11 @@ pub struct CommandTool {
 pub struct SqlTelemetryConfig {
     pub url: str = "",
     pub database: str = "default",
+    pub user: str = "",
     pub token: str = "",
     pub token_env: str = "HARNESS_SQL_TOKEN",
+    pub auth_header: str = "Authorization",
+    pub auth_prefix: str = "Bearer ",
 }
 
 /// Top-level harness configuration loaded from JSON + optional local vault file + environment.
@@ -60,7 +65,10 @@ pub struct HarnessConfig {
     pub vlm_model: str = "",
     pub vlm_api_key: str = "",
     pub vlm_api_key_env: str = "HARNESS_VLM_API_KEY",
+    pub vlm_auth_header: str = "",
+    pub vlm_auth_prefix: str = "",
     pub visual_roots: Vec<str> = [],
+    pub allowed_http_hosts: Vec<str> = [],
     pub vault_file: str = "",
     pub poll_interval_ms: u64 = 5_000,
     pub max_steps_per_event: u64 = 4,
@@ -119,6 +127,8 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
         vlm_model: text_or(root, "vlm_model", ""),
         vlm_api_key: text_or(root, "vlm_api_key", ""),
         vlm_api_key_env: text_or(root, "vlm_api_key_env", "HARNESS_VLM_API_KEY"),
+        vlm_auth_header: text_or(root, "vlm_auth_header", ""),
+        vlm_auth_prefix: text_or(root, "vlm_auth_prefix", ""),
         vault_file: text_or(root, "vault_file", ""),
         poll_interval_ms: u64_or(root, "poll_interval_ms", 5_000),
         max_steps_per_event: u64_or(root, "max_steps_per_event", 4),
@@ -130,8 +140,11 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
         cfg.telemetry = SqlTelemetryConfig {
             url: trim_trailing_slash(text_or(tn, "sql_url", "")),
             database: text_or(tn, "sql_database", "default"),
+            user: text_or(tn, "sql_user", ""),
             token: text_or(tn, "sql_token", ""),
             token_env: text_or(tn, "sql_token_env", "HARNESS_SQL_TOKEN"),
+            auth_header: text_or(tn, "sql_auth_header", "Authorization"),
+            auth_prefix: text_or(tn, "sql_auth_prefix", "Bearer "),
         }
     }
 
@@ -177,15 +190,27 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
                         if av.as_str() is .Some(s) { cargs.push(s) }
                     }
                 }
+                let env_keys: Vec<str> = []
+                if item.get("env_keys") is .Some(en) && en.is_array() {
+                    let eit = en.elems()
+                    while eit.next(en) is .Some(ev) {
+                        if ev.as_str() is .Some(s) {
+                            let k = s.trim()
+                            if !k.is_empty() { env_keys.push(k.clone()) }
+                        }
+                    }
+                }
                 let tmo = u64_or(item, "timeout_ms", 60_000)
+                let clamped_tmo = if tmo < 1_000 { 1_000 } else if tmo > 600_000 { 600_000 } else { tmo }
                 cfg.command_tools.push(CommandTool {
                     name,
                     tier: ascii_lower(text_or(item, "tier", "read")),
                     program,
                     args: cargs,
                     cwd: text_or(item, "cwd", ""),
-                    timeout_ms: if tmo < 1_000 { 1_000 } else { tmo },
+                    timeout_ms: clamped_tmo,
                     allow_extra_args: bool_or(item, "allow_extra_args", false),
+                    env_keys,
                     description: text_or(item, "description", ""),
                 })
             }
@@ -198,6 +223,16 @@ pub fn parse_config_json(raw: str) -> HarnessConfig fails { ConfigError } {
             if v.as_str() is .Some(s) {
                 let norm = trim_trailing_slash(s)
                 if !norm.is_empty() { cfg.visual_roots.push(norm) }
+            }
+        }
+    }
+
+    if root.get("allowed_http_hosts") is .Some(harr) && harr.is_array() {
+        let hit = harr.elems()
+        while hit.next(harr) is .Some(hv) {
+            if hv.as_str() is .Some(s) {
+                let norm = ascii_lower(s.trim())
+                if !norm.is_empty() { cfg.allowed_http_hosts.push(norm) }
             }
         }
     }

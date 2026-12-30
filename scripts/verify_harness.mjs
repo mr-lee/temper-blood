@@ -158,7 +158,8 @@ async function main() {
         // Multimodal VLM visual oracle request (`content` is an array containing `image_url` data URLs)
         if (Array.isArray(userContent)) {
           vlmCalls += 1;
-          const imgPart = userContent.find((part) => part.type === 'image_url');
+          const imgParts = userContent.filter((part) => part.type === 'image_url');
+          const imgPart = imgParts[imgParts.length - 1];
           assert(imgPart && typeof imgPart.image_url?.url === 'string' && imgPart.image_url.url.startsWith('data:image/png;base64,'),
             'VLM request must include base64 data:image/png;base64,... image_url');
           const rawB64 = imgPart.image_url.url.slice('data:image/png;base64,'.length);
@@ -276,6 +277,7 @@ async function main() {
       vlm_url: `${mockUrl}/v1/chat/completions`,
       vlm_model: 'mock-vlm-oracle',
       visual_roots: [visualDir],
+      allowed_http_hosts: ['127.0.0.1'],
       poll_interval_ms: 200,
       max_steps_per_event: 5,
       compaction_threshold: 3,

@@ -37,7 +37,8 @@ pub struct TemperReply {
     pub why: str = "",
 }
 
-@derive(Eq, Show)
+/// Intentionally omits `Show` because `bearer_token` holds a credential.
+@derive(Eq)
 pub struct TemperClient {
     pub base_url: str,
     pub app: str,
@@ -75,7 +76,7 @@ pub fn parse_temper_reply(status_code: u64, body: str) -> TemperReply {
         status_code,
         body: body.clone(),
         error_code: if ok_http { "" } else { "HTTP_$status_code" },
-        why: if ok_http { "" } else { truncate_text(body.trim(), 240) },
+        why: if ok_http { "" } else { truncate_text(scan_and_redact(body.trim()).clean_text, 240) },
     } }
     let root = doc.root()
     let ok_flag = if root.get("ok").is_some() { bool_or(root, "ok", ok_http) } else { ok_http }
@@ -157,7 +158,7 @@ pub fn TemperClient.get_record(
     exec_request(c, "GET", path, "", caller)
 }
 
-/// List one page of records via `GET /apps/<app>/tdata/<record>?$top=200` (with optional filter/cursor).
+/// List one page of records via `GET /automatons/<app>/tdata/<record>?$top=200` (with optional filter/cursor).
 pub fn TemperClient.list_records_page(
     c: TemperClient,
     record: str,
@@ -165,7 +166,7 @@ pub fn TemperClient.list_records_page(
     cursor_query: str,
     caller: Caller,
 ) -> TemperReply needs { NetReach } {
-    let base = "/apps/${url_encode(c.app)}/tdata/${url_encode(record)}"
+    let base = "/automatons/${url_encode(c.app)}/tdata/${url_encode(record)}"
     let path = if !cursor_query.is_empty() {
         let q = if cursor_query.starts_with("?") { cursor_query.clone() } else { "?$$skiptoken=${url_encode(cursor_query)}" }
         if !filter.is_empty() { "$base$q&$$top=200&$$filter=${url_encode(filter)}" } else { "$base$q&$$top=200" }
@@ -177,7 +178,7 @@ pub fn TemperClient.list_records_page(
     exec_request(c, "GET", path, "", caller)
 }
 
-/// List records (first page) via `GET /apps/<app>/tdata/<record>?$top=200`.
+/// List records (first page) via `GET /automatons/<app>/tdata/<record>?$top=200`.
 pub fn TemperClient.list_records(
     c: TemperClient,
     record: str,
@@ -187,23 +188,28 @@ pub fn TemperClient.list_records(
 }
 
 /// Fetch all pages of a record type (optionally filtered by `$filter`), following `next` cursors.
-/// Returns a vector of raw JSON row strings (`{"id":...,"fields":...}`).
-pub fn TemperClient.list_all_row_jsons(
+/// Returns `.Ok(rows)` or `.Err(why)` if any page fails so callers never act on silently truncated state.
+pub fn TemperClient.list_all_row_jsons_checked(
     c: TemperClient,
     record: str,
     filter: str,
     caller: Caller,
-) -> Vec<str> needs { NetReach } {
+) -> Result<Vec<str>, str> needs { NetReach } {
     let all: Vec<str> = []
     let cursor = ""
     let page: u64 = 0
     while page < 50 {
         page += 1
         let rep = c.list_records_page(record, filter, cursor, caller)
-        if !rep.ok { break }
-        let doc = std.json.Doc.parse(rep.body) catch { std.json.Bad { .. } => break }
+        if !rep.ok {
+            return .Err("list $record page $page failed (HTTP ${rep.status_code}): ${rep.why}")
+        }
+        let doc = std.json.Doc.parse(rep.body) catch {
+            std.json.Bad { .. } => return .Err("list $record page $page returned invalid JSON"),
+        }
         let root = doc.root()
-        if root.get("rows") is .Some(rows) && rows.is_array() {
+        let rows_opt = if root.get("rows") is .Some(r) { Option.Some(r) } else { root.get("value") }
+        if rows_opt is .Some(rows) && rows.is_array() {
             let it = rows.elems()
             while it.next(rows) is .Some(item) {
                 all.push(item.encode())
@@ -213,5 +219,18 @@ pub fn TemperClient.list_all_row_jsons(
         if next.is_empty() || next == cursor { break }
         cursor = next
     }
-    all
+    .Ok(all)
+}
+
+/// Convenience wrapper returning rows or empty on error.
+pub fn TemperClient.list_all_row_jsons(
+    c: TemperClient,
+    record: str,
+    filter: str,
+    caller: Caller,
+) -> Vec<str> needs { NetReach } {
+    match c.list_all_row_jsons_checked(record, filter, caller) {
+        .Ok(rows) => rows,
+        .Err(_) => [],
+    }
 }

@@ -312,13 +312,16 @@ test "parse_llm_response and parse_visual_verdict extract OpenAI and Anthropic p
 
     let anth_resp = r#"{"choices":[{"message":{"role":"assistant","content":"{\"passed\":true,\"summary\":\"clean\",\"blocking_defects\":[]}"}}],"usage":{"input_tokens":800,"output_tokens":40,"cache_read_input_tokens":600,"cache_creation_input_tokens":120}}"#
     let v1 = parse_visual_verdict(anth_resp)
-    assert(v1.ok && v1.passed && v1.tokens_used == 840 && v1.cache_read_tokens == 600 && v1.cache_write_tokens == 120)
+    // Anthropic input_tokens excludes cached read/write tokens: 800 + 600 + 120 + 40 = 1560.
+    assert(v1.ok && v1.passed && v1.tokens_used == 1560 && v1.cache_read_tokens == 600 && v1.cache_write_tokens == 120)
 }
 
-test "visual before/after diffing detects changed vs byte-identical views and persists visual_history.jsonl" {
+test "visual before/after diffing isolates subdirs, multi-verdict stems, and persists history" {
     provide { std.sys.Host } {
-        let dir = "/tmp/temper-harness-vis-diff-test"
+        let dir = "/tmp/temper-harness-vis-diff-test-${std.sys.Clock.now()}"
         let _ = std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
         let vp = "$dir/verdict.json"
         let img1 = std.bytes.of_str("PNG-VIEW-1-V1")
         let img2 = std.bytes.of_str("PNG-VIEW-2-V1")
@@ -326,26 +329,154 @@ test "visual before/after diffing detects changed vs byte-identical views and pe
         assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$v1_json\n"))).is_ok())
 
         let roots: Vec<str> = [dir.clone()]
-        let v1_imgs: Vec<(str, str, Vec<u8>)> = [
-            ("01-desk.png", "image/png", std.slice.to_vec(img1.view_of())),
-            ("02-mob.png", "image/png", std.slice.to_vec(img2.view_of())),
+        // Same basename `hero.png` in two distinct subdirs must NOT collide in `.visual_prev_verdict/`!
+        let v1_imgs: Vec<(str, str, str, Vec<u8>)> = [
+            ("hero.png", "$dir/desktop/hero.png", "image/png", std.slice.to_vec(img1.view_of())),
+            ("hero.png", "$dir/mobile/hero.png", "image/png", std.slice.to_vec(img2.view_of())),
         ]
         persist_visual_history_and_prev(roots.clone(), vp.clone(), v1_json.clone(), v1_imgs)
 
-        // Now modify 01-desk.png while leaving 02-mob.png byte-identical.
+        // Modify desktop/hero.png while leaving mobile/hero.png byte-identical.
         let img1_v2 = std.bytes.of_str("PNG-VIEW-1-V2-FIXED")
-        let v2_imgs: Vec<(str, str, Vec<u8>)> = [
-            ("01-desk.png", "image/png", std.slice.to_vec(img1_v2.view_of())),
-            ("02-mob.png", "image/png", std.slice.to_vec(img2.view_of())),
+        let v2_imgs: Vec<(str, str, str, Vec<u8>)> = [
+            ("hero.png", "$dir/desktop/hero.png", "image/png", std.slice.to_vec(img1_v2.view_of())),
+            ("hero.png", "$dir/mobile/hero.png", "image/png", std.slice.to_vec(img2.view_of())),
         ]
-        let diff = build_visual_diff_context(roots, vp, v2_imgs)
+        let diff = build_visual_diff_context(roots.clone(), vp, v2_imgs)
         assert(diff.has_prev && !diff.prev_passed)
         assert(diff.prev_defects.len() == 1 && diff.prev_defects[0] == "header overlaps nav")
-        assert(diff.changed_views.len() == 1 && diff.changed_views[0] == "01-desk.png")
-        assert(diff.unchanged_views.len() == 1 && diff.unchanged_views[0] == "02-mob.png")
-        assert(diff.prev_images.len() == 1 && diff.prev_images[0].label == "01-desk.png")
+        assert(diff.changed_views.len() == 1 && diff.changed_views[0] == "hero.png")
+        assert(diff.unchanged_views.len() == 1 && diff.unchanged_views[0] == "hero.png")
+        assert(diff.prev_images.len() == 1 && diff.prev_images[0].label == "hero.png")
 
-        let hist_raw = std.sys.Fs.read_text("$dir/visual_history.jsonl") catch { _ => "" }
+        let hist_raw = std.sys.Fs.read_text("$dir/verdict.history.jsonl") catch { _ => "" }
         assert(hist_raw.contains("clipped header"))
     }
+}
+
+test "adversarial SQL guard blocks quoted table functions, tagged dollar quotes, and ClickHouse IO functions" {
+    assert(!is_readonly_sql("SELECT * FROM `url`('http://169.254.169.254/latest/meta-data/')"))
+    assert(!is_readonly_sql("SELECT * FROM \"file\"('/etc/passwd')"))
+    assert(!is_readonly_sql("SELECT * FROM gcs('https://storage.googleapis.com/b/k')"))
+    assert(!is_readonly_sql("SELECT * FROM sftp('host', 'user', 'pass', '/etc/passwd')"))
+    assert(!is_readonly_sql("SELECT * FROM sqlite('/tmp/db.sqlite', 'users')"))
+    assert(!is_readonly_sql(r#"SELECT $tag$ok$tag$; DROP TABLE otel_logs"#))
+    assert(is_readonly_sql(r#"SELECT $tag$hello;world$tag$ AS note FROM otel_logs"#))
+}
+
+test "adversarial SSRF guard blocks decimal, hex, octal, IPv6-mapped, IMDS, and private IPs" {
+    assert(is_safe_generic_url("https://api.example.com/status"))
+    assert(!is_safe_generic_url("http://2852039166/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://0xa9fea9fe/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://0251.0376.0251.0376/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://169.254.170.2/v2/credentials"))
+    assert(!is_safe_generic_url("http://100.100.100.200/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://[::ffff:a9fe:a9fe]/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://[fd00:ec2::254]/latest/meta-data/"))
+    assert(!is_safe_generic_url("http://127.0.0.1:8080/admin"))
+    assert(!is_safe_generic_url("http://127.1/admin"))
+    assert(!is_safe_generic_url("http://[::1]:8080/admin"))
+    assert(!is_safe_generic_url("http://10.0.0.1/internal"))
+    assert(!is_safe_generic_url("http://192.168.1.1/router"))
+    assert(!is_safe_generic_url("http://localhost:8080/health"))
+    assert(!is_safe_generic_url("http://user:pass@example.com/"))
+    // Operator URL check still blocks IMDS/link-local while allowing local operator bridges.
+    assert(is_safe_operator_url("http://127.0.0.1:8123/"))
+    assert(!is_safe_operator_url("http://0xa9fea9fe/latest/meta-data/"))
+    assert(!is_safe_operator_url("http://[fd00:ec2::254]/latest/meta-data/"))
+}
+
+test "adversarial redaction catches compound env vars, headers, JWTs, and ignores query emails" {
+    let env_leak = scan_and_redact("HARNESS_LLM_API_KEY=super_live_key_99 TEMPER_AUTH_TOKEN=tok_abc_123456 AWS_SECRET_ACCESS_KEY=aws_sec_999 X-API-Key: hdr_key_777 token_budget=50000")
+    assert(env_leak.has_secret)
+    assert(!env_leak.clean_text.contains("super_live_key_99"))
+    assert(!env_leak.clean_text.contains("tok_abc_123456"))
+    assert(!env_leak.clean_text.contains("aws_sec_999"))
+    assert(!env_leak.clean_text.contains("hdr_key_777"))
+    assert(env_leak.clean_text.contains("token_budget=50000"))
+
+    let jwt = scan_and_redact("tok=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+    assert(jwt.has_secret)
+    assert(!jwt.clean_text.contains("eyJhbGci"))
+
+    // Query parameter containing `@` after a port `:` must NOT false-positive as URI credentials!
+    let clean_url = scan_and_redact("https://example.com:8443/users?email=alice@example.com")
+    assert(!clean_url.has_secret)
+    assert(clean_url.clean_text == "https://example.com:8443/users?email=alice@example.com")
+}
+
+test "visual verdict mode rejects contradictory ok=true/passed=false and stale image hash override" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/temper-harness-verdict-adv-${std.sys.Clock.now()}"
+        let _ = std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let art = "$dir/app.html"
+        let img = "$dir/hero.png"
+        let vp = "$dir/verdict.json"
+        let art_bytes = std.bytes.of_str("<html>v1</html>")
+        let img_bytes = std.bytes.of_str("PNG-NEW-BROKEN")
+        assert((try std.sys.Fs.write_atomic(art, art_bytes.view_of())).is_ok())
+        assert((try std.sys.Fs.write_atomic(img, img_bytes.view_of())).is_ok())
+        let art_sha = std.enc.hex_str(std.crypto.sha256(art_bytes.view_of()))
+
+        // 1. Stale fingerprint + matching artifact_sha MUST fail when image_paths is non-empty!
+        let stale_v = json_object([
+            ("ok", "true"),
+            ("passed", "true"),
+            ("fingerprint", quoted("0000000000000000000000000000000000000000000000000000000000000000")),
+            ("sha256", quoted(art_sha)),
+            ("summary", quoted("old pass")),
+        ])
+        assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$stale_v\n"))).is_ok())
+        let cfg = HarnessConfig { visual_roots: [dir.clone()] }
+        let spec = json_object([
+            ("title", quoted("Adv verdict")),
+            ("mode", quoted("verdict")),
+            ("fire_on", quoted("pass")),
+            ("artifact_path", quoted(art)),
+            ("image_paths", json_array([quoted(img)])),
+            ("verdict_path", quoted(vp)),
+        ])
+        let r1 = visual_evaluate_selector(cfg.clone(), spec.clone(), "")
+        assert(r1.ok && !r1.matched)
+
+        // 2. Contradictory ok=true with passed=false MUST fail even with exact matching bundle fingerprint!
+        let real_img = std.sys.Fs.resolve(img) catch { _ => img.clone() }
+        let bundle_sha = visual_fingerprint([
+            ("artifact:app.html", std.slice.to_vec(art_bytes.view_of())),
+            ("img:$real_img", std.slice.to_vec(img_bytes.view_of())),
+        ])
+        let contra_v = json_object([
+            ("ok", "true"),
+            ("passed", "false"),
+            ("fingerprint", quoted(bundle_sha)),
+            ("summary", quoted("contradictory verdict")),
+        ])
+        assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$contra_v\n"))).is_ok())
+        let r2 = visual_evaluate_selector(cfg, spec, "")
+        assert(r2.ok && !r2.matched)
+    }
+}
+
+test "build_filtered_child_env excludes parent secret env vars unless explicitly allowlisted" {
+    provide { std.sys.Host } {
+        let env_list = build_filtered_child_env([])
+        for entry in env_list {
+            assert(!entry.starts_with("HARNESS_LLM_API_KEY="))
+            assert(!entry.starts_with("HARNESS_VLM_API_KEY="))
+            assert(!entry.starts_with("HARNESS_SQL_TOKEN="))
+            assert(!entry.starts_with("TEMPER_AUTH_TOKEN="))
+        }
+    }
+}
+
+test "parse_llm_response supports array content parts and preserves cache tokens on parse error" {
+    let arr_resp = r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"{\"action\":\"done\",\"verdict\":\"resolved\",\"summary\":\"array ok\"}"}]}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":60}}}"#
+    let d1 = parse_llm_response(arr_resp)
+    assert(d1.ok && d1.action == "done" && d1.summary == "array ok" && d1.cache_read_tokens == 60)
+
+    let bad_resp = r#"{"choices":[{"message":{"role":"assistant","content":"not-json"}}],"usage":{"input_tokens":50,"output_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":5}}"#
+    let d2 = parse_llm_response(bad_resp)
+    assert(!d2.ok && d2.tokens_used == 95 && d2.cache_read_tokens == 30 && d2.cache_write_tokens == 5)
 }

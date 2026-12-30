@@ -141,10 +141,11 @@ priv fn cmd_tick(args: Vec<str>) -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env
 priv fn cmd_run(args: Vec<str>) -> u8 needs { ExecCaps, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let cfg = match load_cfg_from_args(args) { .Ok(c) => c, .Err(e) => return fail_msg(e) }
     let max_ticks = flag_i64(args, "--ticks", 0)
+    let last_polled_ms: Map<str, i64> = Map.new()
     let n: i64 = 0
     while max_ticks <= 0 || n < max_ticks {
         n += 1
-        let stats = run_tick(cfg)
+        let stats = run_tick_with_schedule(cfg, mut last_polled_ms, true)
         std.sys.Stdio.eprintln("harness: tick $n polled=${stats.watches_polled} emitted=${stats.events_emitted} handled=${stats.events_handled} actions=${stats.actions_executed} approvals=${stats.approvals_requested} secrets=${stats.secrets_quarantined} compactions=${stats.compactions_run}")
         if max_ticks > 0 && n >= max_ticks { break }
         std.sys.Clock.sleep(std.time.millis(cfg.poll_interval_ms.to_i64()))
