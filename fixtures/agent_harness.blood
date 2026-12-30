@@ -148,6 +148,8 @@ pub struct GoalLoop {
     pub turn_count: i64,
     pub max_turns: i64,
     pub tokens_used: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
     pub token_budget: i64,
     pub active_watches: i64,
     pub max_watches: i64,
@@ -251,6 +253,8 @@ impl GoalLoop {
             turn_count: 0,
             max_turns: max_turns,
             tokens_used: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             token_budget: token_budget,
             active_watches: 0,
             max_watches: max_watches,
@@ -276,12 +280,18 @@ impl GoalLoop {
     }
 
     @temper.action
-    pub fn finish_investigation(mut self, summary: String, tokens_delta: i64) {
+    pub fn finish_investigation(
+        mut self,
+        summary: String,
+        tokens_delta: i64,
+        cache_read_delta: i64,
+        cache_write_delta: i64,
+    ) {
         if self.status != GoalStatus.Investigating {
             fail "GoalLoop must be Investigating."
         }
-        if tokens_delta < 0 {
-            fail "tokens_delta cannot be negative."
+        if tokens_delta < 0 || cache_read_delta < 0 || cache_write_delta < 0 {
+            fail "Token deltas cannot be negative."
         }
         if self.turn_count + 1 > self.max_turns {
             fail "Turn budget exceeded."
@@ -292,6 +302,8 @@ impl GoalLoop {
         } else {
             self.tokens_used = self.tokens_used + tokens_delta
         }
+        self.cache_read_tokens = self.cache_read_tokens + cache_read_delta
+        self.cache_write_tokens = self.cache_write_tokens + cache_write_delta
         self.last_summary = summary
         self.status = GoalStatus.Active
     }

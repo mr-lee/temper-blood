@@ -25,7 +25,37 @@ pub struct AgentDecision {
     pub verdict: str = "handled",
     pub summary: str = "",
     pub tokens_used: i64 = 0,
+    pub cache_read_tokens: i64 = 0,
+    pub cache_write_tokens: i64 = 0,
     pub error: str = "",
+}
+
+/// Extract `(total_tokens, cache_read_tokens, cache_write_tokens)` from OpenAI or Anthropic-style `usage`.
+pub fn parse_usage_tokens(root: std.json.DocNode) -> (i64, i64, i64) {
+    let .Some(u) = root.get("usage") else {
+        return (0, 0, 0)
+    }
+    let prompt_tok = i64_or(u, "prompt_tokens", i64_or(u, "input_tokens", 0))
+    let comp_tok = i64_or(u, "completion_tokens", i64_or(u, "output_tokens", 0))
+    let total = i64_or(u, "total_tokens", prompt_tok + comp_tok)
+
+    let cache_read = i64_or(u, "cache_read_input_tokens", i64_or(u, "cache_read_tokens", 0))
+    if cache_read == 0 {
+        if u.get("prompt_tokens_details") is .Some(ptd) {
+            cache_read = i64_or(ptd, "cached_tokens", 0)
+        }
+    }
+    let cache_write = i64_or(u, "cache_creation_input_tokens", i64_or(u, "cache_write_tokens", 0))
+    if cache_write == 0 {
+        if u.get("prompt_tokens_details") is .Some(ptd) {
+            cache_write = i64_or(ptd, "cache_write_tokens", 0)
+        }
+    }
+    (
+        if total > 0 { total } else { 0 },
+        if cache_read > 0 { cache_read } else { 0 },
+        if cache_write > 0 { cache_write } else { 0 },
+    )
 }
 
 /// Extract a JSON object from an assistant content string (handles optional ```json fences).
@@ -49,11 +79,7 @@ pub fn parse_llm_response(raw_body: str) -> AgentDecision {
     let doc = std.json.Doc.parse(raw_body) catch { std.json.Bad { .. } => return AgentDecision { ok: false, error: "LLM returned non-JSON response" } }
     let root = doc.root()
 
-    let tokens: i64 = if root.get("usage") is .Some(u) {
-        i64_or(u, "total_tokens", i64_or(u, "prompt_tokens", 0) + i64_or(u, "completion_tokens", 0))
-    } else {
-        0
-    }
+    let (tokens, cache_read, cache_write) = parse_usage_tokens(root)
 
     let content = ""
     if root.get("choices") is .Some(choices) && choices.is_array() {
@@ -74,6 +100,8 @@ pub fn parse_llm_response(raw_body: str) -> AgentDecision {
                                         tool_name: tname,
                                         args_json: targs,
                                         tokens_used: tokens,
+                                        cache_read_tokens: cache_read,
+                                        cache_write_tokens: cache_write,
                                     }
                                 }
                             }
@@ -120,6 +148,8 @@ pub fn parse_llm_response(raw_body: str) -> AgentDecision {
         verdict: text_or(d, "verdict", "handled"),
         summary: text_or(d, "summary", ""),
         tokens_used: tokens,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
     }
 }
 
@@ -217,6 +247,19 @@ pub struct VisualImage {
     pub base64: str,
 }
 
+/// Before/after iteration context passed to `ask_visual_oracle` when a previous render snapshot exists.
+@derive(Eq, Show)
+pub struct VisualDiffContext {
+    pub has_prev: bool = false,
+    pub prev_passed: bool = false,
+    pub prev_fingerprint: str = "",
+    pub prev_summary: str = "",
+    pub prev_defects: Vec<str> = [],
+    pub changed_views: Vec<str> = [],
+    pub unchanged_views: Vec<str> = [],
+    pub prev_images: Vec<VisualImage> = [],
+}
+
 /// Structured pass/fail verdict returned by `ask_visual_oracle`.
 @derive(Eq, Show)
 pub struct VisualVerdict {
@@ -225,6 +268,8 @@ pub struct VisualVerdict {
     pub summary: str = "",
     pub blocking_defects: Vec<str> = [],
     pub tokens_used: i64 = 0,
+    pub cache_read_tokens: i64 = 0,
+    pub cache_write_tokens: i64 = 0,
     pub error: str = "",
 }
 
@@ -244,11 +289,7 @@ pub fn parse_visual_verdict(raw_body: str) -> VisualVerdict {
         std.json.Bad { .. } => return VisualVerdict { ok: false, error: "VLM returned non-JSON response" },
     }
     let root = doc.root()
-    let tokens: i64 = if root.get("usage") is .Some(u) {
-        i64_or(u, "total_tokens", i64_or(u, "prompt_tokens", 0) + i64_or(u, "completion_tokens", 0))
-    } else {
-        0
-    }
+    let (tokens, cache_read, cache_write) = parse_usage_tokens(root)
 
     let content = ""
     if root.get("choices") is .Some(choices) && choices.is_array() {
@@ -313,10 +354,12 @@ pub fn parse_visual_verdict(raw_body: str) -> VisualVerdict {
         summary: text_or(v, "summary", ""),
         blocking_defects: defects,
         tokens_used: tokens,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
     }
 }
 
-/// Evaluate one or more rendered screenshots (and optional reference images) against a rubric
+/// Evaluate one or more rendered screenshots (and optional reference / BEFORE images) against a rubric
 /// using an OpenAI-compatible multimodal `/v1/chat/completions` VLM endpoint.
 pub fn ask_visual_oracle(
     cfg: HarnessConfig,
@@ -324,6 +367,7 @@ pub fn ask_visual_oracle(
     rubric: Vec<str>,
     images: Vec<VisualImage>,
     refs: Vec<VisualImage>,
+    diff: VisualDiffContext,
 ) -> VisualVerdict needs { NetReach } {
     let url = if !cfg.vlm_url.trim().is_empty() { cfg.vlm_url.trim().clone() } else { cfg.llm_url.trim().clone() }
     let model = if !cfg.vlm_model.trim().is_empty() { cfg.vlm_model.trim().clone() } else { cfg.llm_model.trim().clone() }
@@ -348,14 +392,38 @@ pub fn ask_visual_oracle(
 
     let system_prompt = """
 You are a strict multimodal visual-craft oracle inside the Temper-Blood Agent Harness.
-Inspect every attached rendered view carefully against the rubric (and any reference images).
+Inspect every attached rendered view carefully against the rubric (and any reference or BEFORE/AFTER iteration images).
+When BEFORE (previous iteration) and AFTER (current iteration) images are attached, explicitly verify whether each prior blocking defect is resolved and flag any visual regressions.
 Respond with ONLY one JSON object:
 {"passed": true|false, "summary": "concise visual assessment", "blocking_defects": ["specific defect 1", ...]}
 If ANY rubric item fails or has a clear visual defect (overlap, clipping, blank panel, missing texture, unreadable contrast), set "passed": false and list each concrete defect in "blocking_defects".
 """
 
+    let diff_buf = std.bytes.Bytes.new()
+    if diff.has_prev {
+        let pstat = if diff.prev_passed { "PASSED" } else { "FAILED" }
+        diff_buf.push_str("\nPrevious iteration: $pstat")
+        if !diff.prev_summary.is_empty() {
+            diff_buf.push_str(" — ${diff.prev_summary}")
+        }
+        diff_buf.push_str("\n")
+        if !diff.prev_defects.is_empty() {
+            diff_buf.push_str("Prior blocking defects to verify fixed:\n")
+            for pd in diff.prev_defects {
+                diff_buf.push_str("- $pd\n")
+            }
+        }
+        if !diff.changed_views.is_empty() {
+            diff_buf.push_str("Changed views since prior iteration: ${std.text.join(diff.changed_views, ", ")}\n")
+        }
+        if !diff.unchanged_views.is_empty() {
+            diff_buf.push_str("Byte-identical views since prior iteration: ${std.text.join(diff.unchanged_views, ", ")}\n")
+        }
+    }
+    let diff_text = diff_buf.to_str() ?? ""
+
     let parts: Vec<str> = []
-    let intro = "Visual audit: $title\nRubric:\n$rubric_text\nInspect the attached image(s) and return your JSON verdict."
+    let intro = "Visual audit: $title\nRubric:\n$rubric_text$diff_text\nInspect the attached image(s) and return your JSON verdict."
     parts.push(json_object([("type", quoted("text")), ("text", quoted(intro))]))
 
     for rf in refs {
@@ -363,8 +431,14 @@ If ANY rubric item fails or has a clear visual defect (overlap, clipping, blank 
         let img_obj = json_object([("url", quoted("data:${rf.mime};base64,${rf.base64}"))])
         parts.push(json_object([("type", quoted("image_url")), ("image_url", img_obj)]))
     }
+    for pim in diff.prev_images {
+        parts.push(json_object([("type", quoted("text")), ("text", quoted("BEFORE (previous iteration): ${pim.label}"))]))
+        let img_obj = json_object([("url", quoted("data:${pim.mime};base64,${pim.base64}"))])
+        parts.push(json_object([("type", quoted("image_url")), ("image_url", img_obj)]))
+    }
     for im in images {
-        parts.push(json_object([("type", quoted("text")), ("text", quoted("Rendered view: ${im.label}"))]))
+        let tag = if diff.has_prev { "AFTER (current iteration): ${im.label}" } else { "Rendered view: ${im.label}" }
+        parts.push(json_object([("type", quoted("text")), ("text", quoted(tag))]))
         let img_obj = json_object([("url", quoted("data:${im.mime};base64,${im.base64}"))])
         parts.push(json_object([("type", quoted("image_url")), ("image_url", img_obj)]))
     }

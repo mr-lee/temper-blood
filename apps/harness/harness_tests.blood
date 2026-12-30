@@ -304,3 +304,48 @@ test "visual_evaluate_selector refuses empty visual_roots and non-read capture c
         assert(!r2.ok && r2.error.contains("non-read"))
     }
 }
+
+test "parse_llm_response and parse_visual_verdict extract OpenAI and Anthropic prompt cache tokens" {
+    let openai_resp = r#"{"choices":[{"message":{"role":"assistant","content":"{\"action\":\"done\",\"verdict\":\"resolved\",\"summary\":\"ok\"}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":760}}}"#
+    let d1 = parse_llm_response(openai_resp)
+    assert(d1.ok && d1.tokens_used == 1050 && d1.cache_read_tokens == 760 && d1.cache_write_tokens == 0)
+
+    let anth_resp = r#"{"choices":[{"message":{"role":"assistant","content":"{\"passed\":true,\"summary\":\"clean\",\"blocking_defects\":[]}"}}],"usage":{"input_tokens":800,"output_tokens":40,"cache_read_input_tokens":600,"cache_creation_input_tokens":120}}"#
+    let v1 = parse_visual_verdict(anth_resp)
+    assert(v1.ok && v1.passed && v1.tokens_used == 840 && v1.cache_read_tokens == 600 && v1.cache_write_tokens == 120)
+}
+
+test "visual before/after diffing detects changed vs byte-identical views and persists visual_history.jsonl" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/temper-harness-vis-diff-test"
+        let _ = std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
+        let vp = "$dir/verdict.json"
+        let img1 = std.bytes.of_str("PNG-VIEW-1-V1")
+        let img2 = std.bytes.of_str("PNG-VIEW-2-V1")
+        let v1_json = r#"{"ok":false,"passed":false,"fingerprint":"fp1","summary":"clipped header","blocking_defects":["header overlaps nav"]}"#
+        assert((try std.sys.Fs.write_atomic(vp, std.bytes.of_str("$v1_json\n"))).is_ok())
+
+        let roots: Vec<str> = [dir.clone()]
+        let v1_imgs: Vec<(str, str, Vec<u8>)> = [
+            ("01-desk.png", "image/png", std.slice.to_vec(img1.view_of())),
+            ("02-mob.png", "image/png", std.slice.to_vec(img2.view_of())),
+        ]
+        persist_visual_history_and_prev(roots.clone(), vp.clone(), v1_json.clone(), v1_imgs)
+
+        // Now modify 01-desk.png while leaving 02-mob.png byte-identical.
+        let img1_v2 = std.bytes.of_str("PNG-VIEW-1-V2-FIXED")
+        let v2_imgs: Vec<(str, str, Vec<u8>)> = [
+            ("01-desk.png", "image/png", std.slice.to_vec(img1_v2.view_of())),
+            ("02-mob.png", "image/png", std.slice.to_vec(img2.view_of())),
+        ]
+        let diff = build_visual_diff_context(roots, vp, v2_imgs)
+        assert(diff.has_prev && !diff.prev_passed)
+        assert(diff.prev_defects.len() == 1 && diff.prev_defects[0] == "header overlaps nav")
+        assert(diff.changed_views.len() == 1 && diff.changed_views[0] == "01-desk.png")
+        assert(diff.unchanged_views.len() == 1 && diff.unchanged_views[0] == "02-mob.png")
+        assert(diff.prev_images.len() == 1 && diff.prev_images[0].label == "01-desk.png")
+
+        let hist_raw = std.sys.Fs.read_text("$dir/visual_history.jsonl") catch { _ => "" }
+        assert(hist_raw.contains("clipped header"))
+    }
+}

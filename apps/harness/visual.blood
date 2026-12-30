@@ -16,9 +16,178 @@
 namespace harness
 
 priv const MAX_VISUAL_IMAGES: u64 = 12
+priv const MAX_VISUAL_BEFORE_IMAGES: u64 = 6
+priv const MAX_VISUAL_HISTORY_LINES: u64 = 20
 priv const MAX_VISUAL_IMAGE_BYTES: u64 = 4_194_304
 priv const MAX_VISUAL_ARTIFACT_BYTES: u64 = 33_554_432
 priv const MAX_VISUAL_VERDICT_BYTES: u64 = 262_144
+
+priv fn visual_now_ms() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns / 1_000_000 }
+}
+
+/// Sanitize an image basename for safe storage inside `.visual_prev/`.
+priv fn safe_prev_name(label: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+    }
+    let s = out.to_str() ?? "view.png"
+    if s.is_empty() || s == "." || s == ".." { "view.png" } else { s }
+}
+
+/// Load previous iteration verdict & `.visual_prev` image snapshots (strictly inside `roots`)
+/// to build a `VisualDiffContext` comparing previous vs current renders.
+priv fn build_visual_diff_context(
+    roots: Vec<str>,
+    verdict_path: str,
+    loaded_images: Vec<(str, str, Vec<u8>)>,
+) -> VisualDiffContext needs { std.sys.Fs } {
+    if verdict_path.is_empty() {
+        return VisualDiffContext {}
+    }
+    let real_vp = match resolve_visual_path(roots, verdict_path, false) {
+        .Ok(p) => p,
+        .Err(_) => return VisualDiffContext {},
+    }
+    if !(std.sys.Fs.exists(real_vp) ?? false) {
+        return VisualDiffContext {}
+    }
+    let vbytes = match read_bounded_file(real_vp, MAX_VISUAL_VERDICT_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return VisualDiffContext {},
+    }
+    let vtext = match (try std.Vec.to_str(vbytes)) {
+        .Ok(s) => s,
+        .Err(_) => return VisualDiffContext {},
+    }
+    let vdoc = match (try std.json.Doc.parse(vtext)) {
+        .Ok(d) => d,
+        .Err(_) => return VisualDiffContext {},
+    }
+    let vr = vdoc.root()
+    if !vr.is_object() {
+        return VisualDiffContext {}
+    }
+
+    let prev_passed = bool_or(vr, "passed", bool_or(vr, "ok", false))
+    let prev_fp = text_or(vr, "fingerprint", "").trim().clone()
+    let prev_summary = scan_and_redact(text_or(vr, "summary", "")).clean_text
+    let prev_defects: Vec<str> = []
+    for d in str_array_in(vr, "blocking_defects") {
+        prev_defects.push(scan_and_redact(d).clean_text.clone())
+    }
+
+    let changed_views: Vec<str> = []
+    let unchanged_views: Vec<str> = []
+    let prev_images: Vec<VisualImage> = []
+
+    if parent_dir(real_vp) is .Some(vdir) {
+        let resolved_roots = resolve_visual_roots(roots)
+        let prev_dir = "$vdir/.visual_prev"
+        if (std.sys.Fs.exists(prev_dir) ?? false) {
+            for (label, mime, cur_bytes) in loaded_images {
+                let prev_file = "$prev_dir/${safe_prev_name(label)}"
+                let cur_sha = std.enc.hex_str(std.crypto.sha256(cur_bytes.view_of()))
+                if resolve_visual_path(resolved_roots.clone(), prev_file, true) is .Ok(real_pf) {
+                    if read_bounded_file(real_pf, MAX_VISUAL_IMAGE_BYTES) is .Ok(prev_bytes) {
+                        let prev_sha = std.enc.hex_str(std.crypto.sha256(prev_bytes.view_of()))
+                        if prev_sha == cur_sha {
+                            unchanged_views.push(label.clone())
+                        } else {
+                            changed_views.push(label.clone())
+                            if prev_images.len() < MAX_VISUAL_BEFORE_IMAGES {
+                                prev_images.push(VisualImage {
+                                    label: label.clone(),
+                                    mime: mime.clone(),
+                                    base64: std.enc.base64_str(prev_bytes.view_of(), .Standard),
+                                })
+                            }
+                        }
+                        continue
+                    }
+                }
+                changed_views.push(label.clone())
+            }
+        }
+    }
+
+    VisualDiffContext {
+        has_prev: true,
+        prev_passed,
+        prev_fingerprint: prev_fp,
+        prev_summary,
+        prev_defects,
+        changed_views,
+        unchanged_views,
+        prev_images,
+    }
+}
+
+/// Append a JSONL verdict entry to `<verdict_dir>/visual_history.jsonl` (capped at `MAX_VISUAL_HISTORY_LINES`)
+/// and snapshot current renders into `<verdict_dir>/.visual_prev/` for next-iteration BEFORE/AFTER diffing.
+priv fn persist_visual_history_and_prev(
+    roots: Vec<str>,
+    verdict_path: str,
+    entry_json: str,
+    loaded_images: Vec<(str, str, Vec<u8>)>,
+) needs { std.sys.Fs } {
+    let .Some(raw_vdir) = parent_dir(verdict_path) else { return }
+    let resolved_roots = resolve_visual_roots(roots)
+    let vdir = std.sys.Fs.resolve(raw_vdir) catch { std.sys.IoError { .. } => raw_vdir }
+    if !is_allowed_visual_path(resolved_roots.clone(), vdir) { return }
+
+    // 1. Update visual_history.jsonl (strictly inside `resolved_roots`).
+    let hist_path = "$vdir/visual_history.jsonl"
+    if resolve_visual_path(resolved_roots.clone(), hist_path, false) is .Ok(real_hp) {
+        let lines: Vec<str> = []
+        if (std.sys.Fs.exists(real_hp) ?? false) {
+            if read_bounded_file(real_hp, MAX_VISUAL_VERDICT_BYTES) is .Ok(hbytes) {
+                if (try std.Vec.to_str(hbytes)) is .Ok(htext) {
+                    let start: u64 = 0
+                    for i in 0..htext.len() {
+                        if htext.byte(i) == '\n' {
+                            let ln = htext[start..i].trim()
+                            if !ln.is_empty() { lines.push(ln.clone()) }
+                            start = i + 1
+                        }
+                    }
+                    if start < htext.len() {
+                        let tail = htext[start..htext.len()].trim()
+                        if !tail.is_empty() { lines.push(tail.clone()) }
+                    }
+                }
+            }
+        }
+        lines.push(entry_json.clone())
+        let keep_from: u64 = if lines.len() > MAX_VISUAL_HISTORY_LINES {
+            lines.len() - MAX_VISUAL_HISTORY_LINES
+        } else {
+            0
+        }
+        let buf = std.bytes.Bytes.new()
+        for i in keep_from..lines.len() {
+            buf.push_str(lines[i])
+            buf.push_str("\n")
+        }
+        let _ = try std.sys.Fs.write_atomic(real_hp, buf.view_of())
+    }
+
+    // 2. Snapshot current renders into `<vdir>/.visual_prev/` for automatic BEFORE/AFTER diffing.
+    let prev_dir = "$vdir/.visual_prev"
+    if is_allowed_visual_path(resolved_roots.clone(), prev_dir) {
+        let _ = std.sys.Fs.create_dir_mode(prev_dir, 0o700u32) catch { std.sys.IoError { .. } => {} }
+        for (label, _mime, bytes) in loaded_images {
+            let dst = "$prev_dir/${safe_prev_name(label)}"
+            if resolve_visual_path(resolved_roots.clone(), dst, false) is .Ok(real_dst) {
+                let _ = try std.sys.Fs.write_atomic(real_dst, bytes.view_of())
+            }
+        }
+    }
+}
 
 /// Return true if `path` is empty, contains NUL, or contains a `..` traversal segment.
 pub fn has_traversal_segment(path: str) -> bool {
@@ -69,6 +238,15 @@ priv fn path_basename(path: str) -> str {
     let norm = trim_trailing_slash(path)
     let slash = std.text.rfind(norm, "/") catch { std.NotFound => return norm }
     if slash + 1 < norm.len() { norm[slash + 1..norm.len()].clone() } else { norm }
+}
+
+priv fn resolve_visual_roots(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let resolved_roots: Vec<str> = []
+    for r in roots {
+        let rr = std.sys.Fs.resolve(r) catch { std.sys.IoError { .. } => trim_trailing_slash(r) }
+        resolved_roots.push(trim_trailing_slash(rr))
+    }
+    resolved_roots
 }
 
 /// Resolve symlinks on `roots` and `path` so a symlink inside an allowlisted root cannot escape.
@@ -347,6 +525,8 @@ pub fn visual_evaluate_selector(
             })
         }
 
+        let diff_ctx = build_visual_diff_context(cfg.visual_roots, verdict_path, loaded_images.clone())
+
         let imgs: Vec<VisualImage> = []
         for (label, mime, bytes) in loaded_images {
             imgs.push(VisualImage {
@@ -356,7 +536,7 @@ pub fn visual_evaluate_selector(
             })
         }
 
-        let v = ask_visual_oracle(cfg, title, rubric, imgs, refs)
+        let v = ask_visual_oracle(cfg, title, rubric, imgs, refs, diff_ctx.clone())
         if !v.ok {
             return SelectorOutcome { ok: false, error: v.error }
         }
@@ -369,20 +549,32 @@ pub fn visual_evaluate_selector(
             clean_defects.push(cd.clone())
             defect_json_items.push(quoted(cd))
         }
+        let changed_json: Vec<str> = []
+        for cv in diff_ctx.changed_views { changed_json.push(quoted(cv)) }
+        let unchanged_json: Vec<str> = []
+        for uv in diff_ctx.unchanged_views { unchanged_json.push(quoted(uv)) }
+        let now_ms = visual_now_ms()
 
         if !verdict_path.is_empty() {
             if resolve_visual_path(cfg.visual_roots, verdict_path, false) is .Ok(real_vp) {
                 let vjson = json_object([
                     ("ok", if v.passed { "true" } else { "false" }),
                     ("passed", if v.passed { "true" } else { "false" }),
+                    ("ts_ms", "$now_ms"),
                     ("fingerprint", quoted(bundle_sha)),
                     ("sha256", quoted(if !artifact_sha.is_empty() { artifact_sha } else { bundle_sha })),
                     ("summary", quoted(clean_sum)),
                     ("blocking_defects", json_array(defect_json_items)),
+                    ("changed_views", json_array(changed_json)),
+                    ("unchanged_views", json_array(unchanged_json)),
+                    ("image_count", "${loaded_images.len()}"),
+                    ("tokens_used", "${v.tokens_used}"),
+                    ("cache_read_tokens", "${v.cache_read_tokens}"),
                 ])
                 if (try std.sys.Fs.write_atomic(real_vp, std.bytes.of_str("$vjson\n"))) is .Err(io_err) {
                     return SelectorOutcome { ok: false, error: "failed to write visual verdict '$verdict_path': $io_err" }
                 }
+                persist_visual_history_and_prev(cfg.visual_roots, real_vp, vjson, loaded_images)
             }
         }
 
